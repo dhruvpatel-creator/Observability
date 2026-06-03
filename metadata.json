@@ -1,0 +1,6 @@
+{
+  "name": "Dozee Observability",
+  "description": "A comprehensive observability platform for Dozee devices, providing real-time issue analysis, inventory tracking, and sensor telemetry visualization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,96 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+export const ORG_MAPPING: Record<string, string> = {
+  "6542b777-cf8a-4075-ac78-a771b5e6ddb5": "Autumn Lake Healthcare",
+  "f972da23-ea49-40e0-b31e-a860167c3b08": "Burbank Parke Care Center",
+  "6b930cc7-3df3-4efe-86b8-5376685c4e0c": "Care Choice",
+  "bf5c0fa9-9154-4963-9771-a825a8b07f64": "Carillon SNF",
+  "afebb14c-5d1b-43d0-b2a9-a13ca3ac43cc": "Chelsea Gardens",
+  "ee5f55d8-8ef3-4052-9924-64409bea2f47": "Cibolo Creek",
+  "126583c6-720c-4d4e-8711-d1442f102146": "GC - Woodlake Nursing Center",
+  "bfa52474-674d-4ec7-94c3-6066e470a5f8": "GC - Copperas Cove LTC Partners",
+  "136adb76-b9b9-44f4-bd29-a495db672340": "GC - Corrigan Care and Rehab Center",
+  "ada96831-bda3-4597-8020-cd95ceecf99e": "Country Pointe WSA",
+  "e04a760a-f122-4843-8864-b417ab772824": "GC - Creekside Village",
+  "3c367e12-dc47-4c5c-81d2-adf48d708eb6": "Crescent Manor Rehab & Living Centre",
+  "bc678104-a98f-495a-a624-0854ed922f0e": "Ennis Care Centre",
+  "90409a9f-2ca6-48b2-baad-e69705a3e6c0": "Fox Subacute Mechanicsburg",
+  "eb9a3e3c-46ee-40c5-9087-f955cdbe88fe": "Fox Subacute South Philadelphia",
+  "d23a7d57-11fd-4ef4-8764-c70bd1067fdc": "Friendship Haven Healthcare and Rehabilitation Center",
+  "ea468e9d-9932-4d03-9d9a-235c9fcaf25f": "Garden Oaks Health and Rehab",
+  "5869d8e7-722c-4b00-85d9-ce45ca8d9d8c": "Gateway Health",
+  "cb1c528a-d5b8-45bc-8c4c-17f8772d6682": "GC - Lubbock LTC Nursing and Rehabilitation",
+  "be5bc991-ada7-4f25-85bf-ed2dee1d8832": "Gem City Nursing and Rehab Center",
+  "fd20c886-ebb4-48ee-93f8-8f154c35a78f": "Golden Acres",
+  "129e9aa7-8674-4799-854c-f943fb882c23": "GC - Groesbeck LTC Nursing and Rehab Center",
+  "d894f45c-794a-4429-9215-0b5cf18f8dff": "Harding Pointe",
+  "5d53d8c0-fc0e-47fe-80fa-47c600315b5a": "Heritage trails nursing and rehab centre",
+  "d2144a1e-3739-461f-bcd7-00cf9d8a9994": "JAG Healthcare",
+  "46aa5582-e3a4-4b5e-98dd-f2d1c7245a91": "JAG Mansfield",
+  "5e9abfd5-62c1-404c-8d38-56c7ac38f23e": "GC - Lakeridge Rehab and Nursing",
+  "191f2016-1ce2-40da-8857-7323db928561": "Marion Pointe",
+  "6bee7df0-25b0-45e4-881c-ab37b01686c1": "Matrix Dayton Nursing and Rehabilitation",
+  "a48c2ccf-ae62-4974-a5b5-588eb1f9406d": "Medina Valley Health and Rehabilitation",
+  "c02b0db1-ee27-4499-b562-64bdb9d02dac": "GC - Mexia LTC Nursing and Rehab",
+  "fff09630-0963-4ad1-8213-b737476e27b4": "Oak Village",
+  "743f0314-7bd1-4146-8f6e-64e58af58e7f": "Oasis at Pearland",
+  "9c831730-7dfb-40a3-9d62-a779525a92a0": "Orrville Pointe",
+  "95904eb7-239a-413d-89b6-dad70564b009": "GC - Panola County Nursing",
+  "8c0e351f-c271-4f55-b8c3-4f2aa0897e49": "Quality Living",
+  "7f5df045-ffe9-4b0f-8c14-06ee66ddcdc5": "GC - Regency Village LTC",
+  "87cd759d-0ab6-4730-98c6-f0537e00504a": "Sanfield Rehab & Living Centre",
+  "0b41b1c3-5af3-4d8d-a566-f1604adbfdbd": "Shelby Pointe",
+  "46929dd4-b433-4894-843e-c8f500f9393c": "St. Dominic Village",
+  "5574be35-14de-415f-adc4-f70bf19fd76f": "GC - Teague Nursing and Rehab",
+  "806434a3-37f9-4c69-be13-73c6686a566a": "The Medical Resort at Bay Area",
+  "64f6b20f-a735-4f52-b6dc-c2d88eae3786": "Tuscany Village Skilled Nursing & Rehabilitation",
+  "92795c09-415f-4fee-b99d-20d15583e177": "The Village at Rockville",
+  "ebad38db-2fe5-4099-abea-841a47be4086": "Union City Care Center",
+  "5d5bccac-c817-42a0-b2df-85d5be20616f": "Vancrest of New Carlisle",
+  "fb909737-8c36-457a-bc00-07abe36e97aa": "Vibrant Living",
+  "efb7694f-0447-44f7-93f5-55e42feeed2b": "GC - Wells LTC Partners",
+  "5ec794e9-0db0-44f5-af54-3e7c1bb143f4": "GC - Woodland Park Nursing Home",
+  "3233842f-1e1c-4621-a2b4-20ccf6b83704": "Aspen Meadows Health and Rehab Center",
+  "1fcaa8ac-8676-48a4-b4c5-1ef3d615da41": "Kennedy Health And Rehab",
+  "f4ef1920-d340-4999-a1d3-2000a0e566e4": "The Riverside Premier Rehabilitation and Healing Center",
+  "a5570e02-62a5-45df-8713-b85c775383fd": "Hot Sprins Health and Rehabilitation",
+  "ac3148c8-d8b9-41c8-9654-b73323f626a2": "Treemont health care center SNF",
+  "685576d8-9862-4eac-ac1b-fa24bab88052": "Polson Health and Rehab Center",
+  "e73b6c75-5f4a-4bde-8eb6-2d2c8a0b1249": "Castle Hills",
+};
+
+export const WIFI_RSSI_THRESHOLDS = {
+  EXCELLENT: -50,
+  GOOD: -60,
+  FAIR: -70,
+  WEAK: -80,
+  POOR: -90,
+};
+
+export const FSR_THRESHOLDS = {
+  EXCELLENT: 800,
+  GOOD: 600,
+  MARGINAL: 400,
+  POOR: 200,
+  CRITICAL: 0,
+};
+
+export const ANALYSIS_RULES = {
+  CRITICAL: {
+    SHEET_DISCONNECTED: "SHEET1=DISCONNECTED for >3 cycles",
+    ZERO_PIPELINE: "No daq/precompute/xdb logs for >1 hour",
+    UPLOAD_STUCK: "Upload Stuck for same device in >5 events within 30 min",
+    NOT_DEFINED: "Device not registered in pod config map",
+  },
+  WARNING: {
+    PERSISTENT_LOW_FSR: "FSR avg < 400 for >5 consecutive cycles",
+    LOW_CONFIDENCE: "HeartRateConfidence AND BreathRateConfidence Low",
+    POOR_WIFI: "WIFI_RSSI < -80 dBm for >50% of readings in 1h",
+    WIFI_AUTH_FAILURES: "WIFI_STAT REASON(2) or REASON(4) >3 times in 1h",
+    LOW_VITALS_QUALITY: "VitalsQuality=Low > 20% of records in 24h",
+    PIPELINE_DROP: "Started Precompute > Finished Precompute by >5% in 1h",
+  },
+};

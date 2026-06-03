@@ -1,0 +1,78 @@
+{
+  "entities": {
+    "UsageLog": {
+      "title": "Usage Log",
+      "description": "Log of user activity and logins",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "The UID of the user"
+        },
+        "email": {
+          "type": "string",
+          "description": "The email of the user"
+        },
+        "activityType": {
+          "type": "string",
+          "enum": ["LOGIN", "PAGE_VIEW", "ANALYSIS_RUN"],
+          "description": "The type of activity performed"
+        },
+        "details": {
+          "type": "string",
+          "description": "Additional details about the activity"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When the activity occurred"
+        }
+      },
+      "required": ["userId", "email", "activityType", "timestamp"]
+    },
+    "KnowledgeItem": {
+      "title": "Knowledge Item",
+      "description": "Product guidelines and troubleshooting procedures for Dozee devices",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["FSR", "Alerts", "WiFi", "Hardware", "General"],
+          "description": "The diagnostic category"
+        },
+        "title": {
+          "type": "string",
+          "description": "Title of the troubleshooting article or guideline"
+        },
+        "content": {
+          "type": "string",
+          "description": "Full text or markdown instructions"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "When the guide was updated"
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "Email address of the engineer who created it"
+        }
+      },
+      "required": ["id", "category", "title", "content", "updatedAt", "createdBy"]
+    }
+  },
+  "firestore": {
+    "usageLogs": {
+      "schema": "UsageLog",
+      "description": "Collection of usage logs"
+    },
+    "knowledgeBase": {
+      "schema": "KnowledgeItem",
+      "description": "Collection of troubleshooting instructions and system specifications"
+    }
+  }
+}

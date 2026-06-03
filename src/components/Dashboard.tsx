@@ -1,0 +1,2120 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useState, useMemo, useEffect } from 'react';
+import { 
+  Upload, 
+  Activity, 
+  AlertTriangle, 
+  WifiOff, 
+  Database, 
+  Search, 
+  Filter, 
+  ChevronRight, 
+  Settings,
+  X,
+  Check,
+  Clock,
+  Info,
+  RefreshCw,
+  FileText,
+  HelpCircle,
+  SearchX,
+  User,
+  Unlink,
+  Link as LinkIcon,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  Building2,
+  LogOut,
+  BookOpen,
+  Plus,
+  Loader2,
+  Folder
+} from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
+import { 
+  LineChart, 
+  Line, 
+  XAxis, 
+  YAxis, 
+  CartesianGrid, 
+  Tooltip, 
+  PieChart,
+  Pie,
+  Cell,
+  Legend,
+  ResponsiveContainer,
+  ScatterChart,
+  Scatter,
+  ZAxis,
+  ReferenceLine
+} from 'recharts';
+import { format } from 'date-fns';
+import { formatInTimeZone } from 'date-fns-tz';
+import { TableVirtuoso } from 'react-virtuoso';
+import { clsx, type ClassValue } from 'clsx';
+import { twMerge } from 'tailwind-merge';
+import Papa from 'papaparse';
+import { auth, logActivity } from '../lib/firebase';
+import { signOut } from 'firebase/auth';
+
+import { DeviceRecord, Config, DashboardStats, DeviceStatus, PairLog, UserRecord, DeepDiveData } from '../types';
+import { parseRawData, processDeviceData } from '../utils';
+import DeviceDetail from './DeviceDetail';
+
+// --- UI Components ---
+
+function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+
+const Card = ({ children, className, ...props }: { children: React.ReactNode; className?: string; [key: string]: any }) => (
+  <div className={cn("bg-white border border-zinc-200 rounded-xl shadow-sm", className)} {...props}>
+    {children}
+  </div>
+);
+
+const Badge = ({ children, variant = 'default' }: { children: React.ReactNode; variant?: 'default' | 'success' | 'warning' | 'error' | 'info' | 'purple' | 'yellow' | 'orange' | 'sky' | 'red' | 'zinc' | 'indigo' }) => {
+  const variants = {
+    default: "bg-zinc-100 text-zinc-800",
+    success: "bg-emerald-100 text-emerald-800",
+    warning: "bg-amber-100 text-amber-800",
+    error: "bg-rose-100 text-rose-800",
+    info: "bg-blue-100 text-blue-800",
+    purple: "bg-purple-100 text-purple-800",
+    yellow: "bg-yellow-100 text-yellow-800",
+    orange: "bg-orange-100 text-orange-800",
+    sky: "bg-sky-100 text-sky-800",
+    red: "bg-red-100 text-red-800",
+    zinc: "bg-zinc-100 text-zinc-800",
+    indigo: "bg-indigo-100 text-indigo-800",
+  };
+  return (
+    <span className={cn("px-2 py-0.5 rounded-full text-xs font-medium", variants[variant])}>
+      {children}
+    </span>
+  );
+};
+
+const InfoIcon = ({ text, placement = 'top' }: { text: string, placement?: 'top' | 'bottom' }) => (
+  <div className="group relative inline-block ml-1 align-middle">
+    <div className="w-5 h-5 rounded-full bg-zinc-100 flex items-center justify-center hover:bg-emerald-50 transition-colors cursor-help">
+      <Info size={12} className="text-zinc-500 group-hover:text-emerald-600" />
+    </div>
+    <div className={cn(
+      "absolute left-1/2 -translate-x-1/2 w-48 p-2 bg-zinc-900 text-white text-[10px] rounded-lg opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity z-[100] shadow-xl",
+      placement === 'top' ? "bottom-full mb-2" : "top-full mt-2"
+    )}>
+      {text}
+      <div className={cn(
+        "absolute left-1/2 -translate-x-1/2 border-8 border-transparent",
+        placement === 'top' ? "top-full border-t-zinc-900" : "bottom-full border-b-zinc-900"
+      )} />
+    </div>
+  </div>
+);
+
+function downsampleDataList<T>(arr: T[], maxPoints = 40): T[] {
+  if (!arr || arr.length <= maxPoints) return arr;
+  const result: T[] = [];
+  const step = arr.length / maxPoints;
+  for (let i = 0; i < maxPoints; i++) {
+    const idx = Math.min(Math.floor(i * step), arr.length - 1);
+    result.push(arr[idx]);
+  }
+  return result;
+}
+
+const Sparkline = ({ data: rawData, properties, width = 160, height = 32 }: { data: any[], properties?: any, width?: number, height?: number }) => {
+  const data = React.useMemo(() => downsampleDataList(rawData || [], 45), [rawData]);
+  if (!data || data.length === 0) return <div className="flex items-center justify-center h-full text-[10px] text-zinc-400 italic">No FSR data</div>;
+
+  const values = data.map(d => d.FsrValue);
+  // Use properties to define Y scale if available, otherwise auto-scale
+  const baseline = properties?.FsrBaseline || 1024;
+  const threshold = properties?.FsrThreshold || 874;
+  const lowFsrY = threshold;
+  
+  const validValues = values.filter(v => typeof v === 'number' && !isNaN(v));
+  if (validValues.length === 0 && (isNaN(lowFsrY) || isNaN(baseline))) {
+    return <div className="flex items-center justify-center h-full text-[10px] text-zinc-400 italic">Invalid FSR data</div>;
+  }
+
+  const minVal = Math.min(...(validValues.length > 0 ? validValues : [0]), !isNaN(lowFsrY) ? lowFsrY - 50 : 0);
+  const maxVal = Math.max(...(validValues.length > 0 ? validValues : [0]), !isNaN(baseline) ? baseline + 50 : 1024);
+  const range = maxVal - minVal || 1;
+
+  const getX = (i: number) => (i / (data.length - 1)) * width;
+  const getY = (val: number) => {
+    if (isNaN(val) || isNaN(minVal) || isNaN(range)) return 0;
+    return height - ((val - minVal) / range) * height;
+  };
+
+  const getPoints = (isOccupiedOnly: boolean) => {
+    return data.map((d, i) => {
+      const val = isOccupiedOnly ? d.occupiedFsrValue : d.FsrValue;
+      if (val === null || val === undefined) return null;
+      return `${getX(i)},${getY(val)}`;
+    }).filter(Boolean).join(' ');
+  };
+
+  const fullPoints = getPoints(false);
+  const occupiedPoints = getPoints(true);
+
+  return (
+    <svg width={width} height={height} className="overflow-visible" preserveAspectRatio="none">
+      {/* Reference Lines */}
+      {properties && (
+        <>
+          <line 
+            x1="0" y1={getY(lowFsrY)} 
+            x2={width} y2={getY(lowFsrY)} 
+            stroke="#f59e0b" strokeWidth="0.5" strokeDasharray="2,2" 
+          />
+        </>
+      )}
+      {/* Background line (grayed out) */}
+      <polyline
+        fill="none"
+        stroke="#a1a1aa"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+        points={fullPoints}
+      />
+      {/* Foreground line (occupied) */}
+      <polyline
+        fill="none"
+        stroke="#10b981"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+        points={occupiedPoints}
+      />
+    </svg>
+  );
+};
+
+// --- Main Dashboard ---
+
+export default function Dashboard({ onNavigateToFacility, initialDevices }: { onNavigateToFacility?: () => void, initialDevices?: string[] }) {
+  const [data, setData] = useState<DeviceRecord[]>([]);
+  const initialDevicesString = React.useMemo(() => initialDevices?.join(', ') || '', [initialDevices]);
+  const [deviceInput, setDeviceInput] = useState(initialDevicesString);
+  const [userInput, setUserInput] = useState('');
+  const [sourceTab, setSourceTab] = useState<'device' | 'user' | 'csv'>('device');
+  const [startDateTime, setStartDateTime] = useState(formatInTimeZone(new Date(Date.now() - 24 * 60 * 60 * 1000), 'UTC', "yyyy-MM-dd'T'HH:mm"));
+  const [endDateTime, setEndDateTime] = useState(formatInTimeZone(new Date(), 'UTC', "yyyy-MM-dd'T'HH:mm"));
+  const [isLoading, setIsLoading] = useState(false);
+  const [config, setConfig] = useState<Config>({
+    duplicateMergeWindow: 60,
+    offlineThreshold: 30,
+    disconnectDurationThreshold: 10,
+    alertFrequencyThreshold: 5,
+  });
+  const [searchTerm, setSearchTerm] = useState('');
+  const [localSearchTerm, setLocalSearchTerm] = useState('');
+
+  // Debounce search term to prevent expensive table re-renders on every keystroke
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setSearchTerm(localSearchTerm);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [localSearchTerm]);
+
+  const [statusFilter, setStatusFilter] = useState<DeviceStatus | 'All'>('All');
+  const [activeFilter, setActiveFilter] = useState<'All' | 'Active' | 'Inactive'>('All');
+  const [selectedDevice, setSelectedDevice] = useState<DeviceRecord | null>(null);
+  const [isConfigOpen, setIsConfigOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'thresholds' | 'grounding'>('thresholds');
+  const [gdocId1, setGdocId1] = useState('1IPJNLyqx-5DRZgMixsKRtiIpmGRlMpUAM2whb1cH4rA');
+  const [gdocId2, setGdocId2] = useState('1rFFzeni2hZfI-36EeYXWcj2I2Mhqw7-nQC5FS0ALrF4');
+  const [confluencePageId, setConfluencePageId] = useState('936116258');
+  const [confluenceDomain, setConfluenceDomain] = useState('turtleshelltech.atlassian.net');
+  const [confluenceEmail, setConfluenceEmail] = useState(localStorage.getItem('confluence_email') || '');
+  const [confluenceApiToken, setConfluenceApiToken] = useState(localStorage.getItem('confluence_api_token') || '');
+  const [googleAccessToken, setGoogleAccessToken] = useState(localStorage.getItem('google_access_token') || '');
+  const [isSyncingGDoc1, setIsSyncingGDoc1] = useState(false);
+  const [isSyncingGDoc2, setIsSyncingGDoc2] = useState(false);
+  const [isSyncingConfPage, setIsSyncingConfPage] = useState(false);
+  const [isSyncingConfFolder, setIsSyncingConfFolder] = useState(false);
+  const [syncStatusMsg, setSyncStatusMsg] = useState<{ type: 'success' | 'error', text: string } | null>(null);
+
+  const handleSyncGDoc = async (documentId: string, whichDoc: 1 | 2) => {
+    if (!googleAccessToken.trim()) {
+      setSyncStatusMsg({ type: 'error', text: 'Please configure your Google Access Token for Google Docs sync.' });
+      return;
+    }
+    const setLoader = whichDoc === 1 ? setIsSyncingGDoc1 : setIsSyncingGDoc2;
+    setLoader(true);
+    setSyncStatusMsg(null);
+    try {
+      localStorage.setItem('google_access_token', googleAccessToken.trim());
+      const res = await fetch('/api/import-google-doc', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${googleAccessToken.trim()}`
+        },
+        body: JSON.stringify({
+          documentId: documentId.trim(),
+          category: 'General'
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Sync failed');
+      }
+      setSyncStatusMsg({ type: 'success', text: `Google Doc ${whichDoc} Synced Successfully: "${data.article?.title || 'Untitled'}"` });
+    } catch (err: any) {
+      console.error(err);
+      setSyncStatusMsg({ type: 'error', text: err.message || 'Failed connecting to Google Drive Sync service.' });
+    } finally {
+      setLoader(false);
+    }
+  };
+
+  const handleSyncConfluencePage = async () => {
+    if (!confluenceEmail.trim() || !confluenceApiToken.trim()) {
+      setSyncStatusMsg({ type: 'error', text: 'Atlassian Email and API Token are required for Confluence page sync.' });
+      return;
+    }
+    setIsSyncingConfPage(true);
+    setSyncStatusMsg(null);
+    try {
+      localStorage.setItem('confluence_email', confluenceEmail.trim());
+      localStorage.setItem('confluence_api_token', confluenceApiToken.trim());
+      const res = await fetch('/api/import-confluence-page', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          domain: confluenceDomain.trim(),
+          pageId: confluencePageId.trim(),
+          email: confluenceEmail.trim(),
+          apiToken: confluenceApiToken.trim(),
+          category: 'General'
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Confluence page sync failed');
+      }
+      setSyncStatusMsg({ type: 'success', text: `Confluence Page Synced: "${data.article?.title || 'Untitled'}"` });
+    } catch (err: any) {
+      console.error(err);
+      setSyncStatusMsg({ type: 'error', text: err.message || 'Failed connecting to Confluence Sync service.' });
+    } finally {
+      setIsSyncingConfPage(false);
+    }
+  };
+
+  const handleSyncConfluenceFolder = async () => {
+    if (!confluenceEmail.trim() || !confluenceApiToken.trim()) {
+      setSyncStatusMsg({ type: 'error', text: 'Atlassian Email and API Token are required for Confluence folder sync.' });
+      return;
+    }
+    setIsSyncingConfFolder(true);
+    setSyncStatusMsg(null);
+    try {
+      localStorage.setItem('confluence_email', confluenceEmail.trim());
+      localStorage.setItem('confluence_api_token', confluenceApiToken.trim());
+      const res = await fetch('/api/import-confluence-folder', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          domain: confluenceDomain.trim(),
+          folderId: confluencePageId.trim(),
+          email: confluenceEmail.trim(),
+          apiToken: confluenceApiToken.trim(),
+          category: 'General'
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Confluence folder sync failed');
+      }
+      setSyncStatusMsg({
+        type: 'success',
+        text: `Confluence Folder Sync Completed! Synced ${data.imported?.length || 0} pages.`
+      });
+    } catch (err: any) {
+      console.error(err);
+      setSyncStatusMsg({ type: 'error', text: err.message || 'Failed connecting to Confluence Folder Sync service.' });
+    } finally {
+      setIsSyncingConfFolder(false);
+    }
+  };
+  const [csvBatch, setCsvBatch] = useState<{ userId?: string, deviceName?: string, startTime: number, endTime: number }[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isFetchingFsr, setIsFetchingFsr] = useState(false);
+
+  useEffect(() => {
+    if (initialDevicesString) {
+      setDeviceInput(initialDevicesString);
+      setSourceTab('device');
+    }
+  }, [initialDevicesString]);
+
+  const parseUtc = (s: string) => {
+    if (!s) return 0;
+    const normalized = (s.includes('Z') || s.includes('+') || (s.includes('-') && s.split('-').length > 3)) 
+      ? s 
+      : `${s.replace(' ', 'T')}Z`;
+    const d = new Date(normalized);
+    return isNaN(d.getTime()) ? new Date(s).getTime() : d.getTime();
+  };
+
+  const fetchFsrData = async (device: DeviceRecord) => {
+    if (!device.analysisStart || !device.analysisEnd || !device.recorderId) return;
+    
+    setIsFetchingFsr(true);
+    try {
+      // Fetch both FSR analysis and FSR properties in parallel!
+      const fsrPromise = fetch(`/api/fsr-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`)
+        .then(async res => {
+          if (res.ok) return res.json();
+          throw new Error("FSR analysis failed");
+        });
+
+      const propPromise = fetch(`/api/fsr-properties?deviceId=${device.recorderId}`)
+        .then(async res => {
+          if (res.ok) return res.json();
+          return null;
+        })
+        .catch(e => {
+          console.error("Error fetching FSR properties:", e);
+          return null;
+        });
+
+      const [rawData, fsrProp] = await Promise.all([fsrPromise, propPromise]);
+      let fsrData: any[] = [];
+      const lowerThreshold = fsrProp ? fsrProp.FsrThreshold : null;
+
+      fsrData = (rawData || []).map((d: any) => {
+        const val = d.fsr;
+        const isLow = lowerThreshold !== null && val < lowerThreshold;
+        return {
+          ...d,
+          FsrValue: val,
+          unixTimestamp: d.time,
+          isLowFsr: isLow,
+          occupiedFsrValue: isLow ? null : val
+        };
+      });
+
+      // Update the device in the data array
+      setData(prev => prev.map(d => d.devicename === device.devicename ? { ...d, fsrData, fsrProperties: fsrProp } : d));
+      // Also update selected device if it's the same one
+      if (selectedDevice?.devicename === device.devicename) {
+        setSelectedDevice(prev => prev ? { ...prev, fsrData, fsrProperties: fsrProp } : null);
+      }
+    } catch (error) {
+      console.error("Error fetching FSR data:", error);
+    } finally {
+      setIsFetchingFsr(false);
+    }
+  };
+
+  const handleDeviceSelect = (device: DeviceRecord) => {
+    setSelectedDevice(device);
+    if (!device.fsrData) {
+      fetchFsrData(device);
+    }
+    if (!device.deepDive || device.deepDive.isLoading) {
+      fetchDeepDive(device);
+    }
+  };
+
+  const fetchDeepDive = async (device: DeviceRecord) => {
+    if (!device.recorderId || !device.analysisStart || !device.analysisEnd) return;
+
+    // Initialize deep dive state if not present
+    setData(prev => prev.map(d => 
+      d.devicename === device.devicename 
+        ? { ...d, deepDive: { lastPairLog: null, userRecords: [], isLoading: true, error: null } } 
+        : d
+    ));
+    if (selectedDevice?.devicename === device.devicename) {
+      setSelectedDevice(prev => prev ? { ...prev, deepDive: { lastPairLog: null, userRecords: [], isLoading: true, error: null } } : null);
+    }
+
+    try {
+      // 1. Fetch both Pair Logs and OpenObserve Vitals in parallel!
+      const pairLogsPromise = fetch(`/api/pair-logs?recorderId=${device.recorderId}`)
+        .then(async res => {
+          if (!res.ok) throw new Error("Failed to fetch pairing logs");
+          return res.json() as Promise<PairLog[]>;
+        });
+
+      const vitalsPromise = fetch(`/api/vitals-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`)
+        .then(async res => {
+          if (res.ok) return res.json();
+          return [];
+        })
+        .catch(e => {
+          console.error("Error fetching OpenObserve vitals:", e);
+          return [];
+        });
+
+      const [pairLogs, rawVitals] = await Promise.all([pairLogsPromise, vitalsPromise]);
+
+      // Find the state at the end of the analysis duration
+      const analysisEndTime = device.analysisEnd; // epoch in seconds
+      const logsBeforeEnd = pairLogs.filter(l => new Date(l.CreatedAt).getTime() / 1000 <= analysisEndTime);
+      const stateAtEnd = logsBeforeEnd.length > 0 ? logsBeforeEnd[0] : (pairLogs.length > 0 ? pairLogs[pairLogs.length - 1] : null);
+      
+      const lastLog = pairLogs.length > 0 ? pairLogs[0] : null; 
+      let userRecords: UserRecord[] = [];
+
+      if (rawVitals && rawVitals.length > 0) {
+        userRecords = rawVitals.map((v: any) => ({
+          Timestamp: v.time,
+          HeartRate: v.HR === -1 ? null : v.HR,
+          HeartRateConfidence: v.HRConf === -1 ? null : v.HRConf,
+          BreathRate: v.BR === -1 ? null : v.BR,
+          BreathRateConfidence: v.BRConf === -1 ? null : v.BRConf,
+          BpDia: null,
+          BpSys: null,
+          SelectedHeartRate: v.HR === -1 ? null : v.HR,
+          Spo2: null,
+          UserId: stateAtEnd?.UserId || "unknown"
+        }));
+      } else if (stateAtEnd?.UserId && stateAtEnd.Action === 'PAIRED') {
+        // Fallback to existing legacy User Records if OpenObserve returned nothing and we have a UserId
+        const from = formatInTimeZone(device.analysisStart * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
+        const to = formatInTimeZone(device.analysisEnd * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
+        
+        try {
+          const recordsResponse = await fetch(
+            `/api/user-records?userId=${stateAtEnd.UserId}&from=${from}&to=${to}`
+          );
+          
+          if (recordsResponse.ok) {
+            const legacyRecords = await recordsResponse.json() || [];
+            userRecords = legacyRecords.map((r: any) => ({
+              ...r
+            }));
+          }
+        } catch (e) {
+          console.error("Error fetching legacy vitals:", e);
+        }
+      }
+
+      const deepDive: DeepDiveData = {
+        lastPairLog: lastLog,
+        pairLogs: pairLogs,
+        userRecords: (userRecords || []).filter(r => 
+          r.HeartRate !== null || 
+          r.BreathRate !== null || 
+          r.Spo2 !== null || 
+          r.BpSys !== null || 
+          r.BpDia !== null
+        ),
+        isLoading: false,
+        error: null
+      };
+
+      const operationalStatus: 'Active' | 'Inactive' | 'Unpaired' = 
+        (!stateAtEnd || stateAtEnd.Action === 'UNPAIRED') 
+          ? 'Unpaired' 
+          : (deepDive.userRecords.length > 0 ? 'Active' : 'Inactive');
+
+      setData(prev => prev.map(d => d.devicename === device.devicename ? { 
+        ...d, 
+        deepDive,
+        operationalStatus,
+        vitalCount: deepDive.userRecords.length
+      } : d));
+      if (selectedDevice?.devicename === device.devicename) {
+        setSelectedDevice(prev => prev ? { 
+          ...prev, 
+          deepDive,
+          operationalStatus,
+          vitalCount: deepDive.userRecords.length
+        } : null);
+      }
+    } catch (err: any) {
+      const errorMsg = err.message || "Deep dive failed";
+      setData(prev => prev.map(d => 
+        d.devicename === device.devicename 
+          ? { ...d, deepDive: { ...(d.deepDive || { lastPairLog: null, userRecords: [], isLoading: false, error: null }), isLoading: false, error: errorMsg } } 
+          : d
+      ));
+      if (selectedDevice?.devicename === device.devicename) {
+        setSelectedDevice(prev => prev ? { ...prev, deepDive: { ...(prev.deepDive || { lastPairLog: null, userRecords: [], isLoading: false, error: null }), isLoading: false, error: errorMsg } } : null);
+      }
+    }
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement> | React.DragEvent) => {
+    let file: File | null = null;
+    if ('files' in e.target && e.target.files) {
+      file = e.target.files[0];
+    } else if ('dataTransfer' in e && e.dataTransfer.files) {
+      file = e.dataTransfer.files[0];
+    }
+
+    if (!file) return;
+
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: true,
+      complete: (results) => {
+        const parsed = results.data.map((row: any) => {
+          const userId = row.userid || row.UserId || row.user_id;
+          const deviceName = row.devicename || row.DeviceName || row.device_name;
+          const start = row.start_time || row.StartTime || row.start;
+          const end = row.end_time || row.EndTime || row.end;
+
+          if ((!deviceName && !userId) || !start || !end) return null;
+
+          // Normalize to UTC if no timezone is provided
+          const parseUtc = (s: string) => {
+            const normalized = (s.includes('Z') || s.includes('+') || (s.includes('-') && s.split('-').length > 3)) 
+              ? s 
+              : `${s.replace(' ', 'T')}Z`;
+            const d = new Date(normalized);
+            return isNaN(d.getTime()) ? new Date(s).getTime() : d.getTime();
+          };
+
+          const startTime = parseUtc(start) * 1000; // to microseconds
+          const endTime = parseUtc(end) * 1000;
+
+          if (isNaN(startTime) || isNaN(endTime)) return null;
+
+          return { userId, deviceName, startTime, endTime };
+        }).filter(Boolean) as { userId?: string, deviceName?: string, startTime: number, endTime: number }[];
+
+        if (parsed.length > 0) {
+          setCsvBatch(parsed);
+          setSourceTab('csv'); // We'll use specific mode logic but with batch data
+          alert(`Successfully parsed ${parsed.length} devices from CSV.`);
+        } else {
+          alert("Could not find required columns (userid/devicename, start_time, end_time) in CSV.");
+        }
+      }
+    });
+  };
+
+  const handleExportCSV = () => {
+    if (filteredData.length === 0) return;
+
+    const exportData = filteredData.map(d => ({
+      'Device Name': d.devicename,
+      'Organization': d.orgName,
+      'Status': d.status,
+      'Last Upload': d.lastUploadTime ? formatInTimeZone(d.lastUploadTime * 1000, 'UTC', 'yyyy-MM-dd HH:mm:ss') : 'N/A',
+      'Last Seen': d.lastSeenLog ? formatInTimeZone(d.lastSeenLog * 1000, 'UTC', 'yyyy-MM-dd HH:mm:ss') : 'N/A',
+      'Issues': d.issues.join(' | '),
+      'Low Conf Count': d.events.filter(e => e.type === 'low_confidence').length,
+      'Low FSR Count': d.events.filter(e => e.type === 'low_fsr').length,
+      'Disconnect Count': d.events.filter(e => e.type === 'disconnect').length,
+      'File Stuck Count': d.events.filter(e => e.type === 'file_stuck').length,
+      'Timeline Snapshot': d.events.map(e => `[${formatInTimeZone(e.timestamp * 1000, 'UTC', 'MMM d, HH:mm')}] ${e.text}`).join(' | ')
+    }));
+
+    const csv = Papa.unparse(exportData);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', `device_health_export_${formatInTimeZone(new Date(), 'UTC', 'yyyyMMdd_HHmm')}.csv`);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const stats = useMemo<DashboardStats>(() => {
+    return {
+      totalDevices: data.length,
+      lowConfidenceDevices: data.filter(d => d.events.some(e => e.type === 'low_confidence')).length,
+      lowFsrDevices: data.filter(d => d.events.some(e => e.type === 'low_fsr')).length,
+      noLogsDevices: data.filter(d => d.status === 'No Compute Logs').length,
+      sheetDisconnectedDevices: data.filter(d => d.status === 'Sheet Disconnected').length,
+      wifiDisconnectedDevices: data.filter(d => d.status === 'WiFi Disconnected').length,
+      fileStuckDevices: data.filter(d => d.status === 'File Stuck').length,
+      noLogsFoundDevices: data.filter(d => d.status === 'No Logs Found').length,
+      activeDevices: data.filter(d => d.operationalStatus === 'Active').length,
+      inactiveDevices: data.filter(d => d.operationalStatus === 'Inactive').length,
+      unpairedDevices: data.filter(d => d.operationalStatus === 'Unpaired').length,
+    };
+  }, [data]);
+
+  const filteredData = useMemo(() => {
+    return data
+      .filter(d => {
+        const matchesSearch = d.devicename.toLowerCase().includes(searchTerm.toLowerCase());
+        const matchesStatus = statusFilter === 'All' || d.status === statusFilter;
+        const matchesActive = activeFilter === 'All' || d.operationalStatus === activeFilter;
+        return matchesSearch && matchesStatus && matchesActive;
+      })
+      .sort((a, b) => {
+        if (a.status === 'No Logs Found' && b.status !== 'No Logs Found') return 1;
+        if (a.status !== 'No Logs Found' && b.status === 'No Logs Found') return -1;
+        return 0;
+      });
+  }, [data, searchTerm, statusFilter]);
+
+  const handleFetchData = async () => {
+    const activeMode = sourceTab === 'user' ? 'user-id' : 'specific';
+    
+    const deviceNames = sourceTab === 'device' && csvBatch.length === 0
+      ? deviceInput.split(/[,\s\n]+/).map(s => s.trim()).filter(Boolean)
+      : [];
+
+    const userIds = sourceTab === 'user'
+      ? userInput.split(/[,\s\n]+/).map(s => s.trim()).filter(Boolean)
+      : [];
+
+    if (sourceTab === 'device' && deviceNames.length === 0 && csvBatch.length === 0) return;
+    if (sourceTab === 'user' && userIds.length === 0) return;
+    
+    setIsLoading(true);
+    try {
+      // Log the activity
+      logActivity('ANALYSIS_RUN', `Mode: ${activeMode}, Start: ${startDateTime}, End: ${endDateTime}`);
+
+      // ... same health check logic ...
+      let healthOk = false;
+      for (let i = 0; i < 3; i++) {
+        try {
+          const healthCheck = await fetch('/api/health');
+          if (healthCheck.ok) {
+            const healthType = healthCheck.headers.get("content-type");
+            if (healthType && healthType.includes("application/json")) {
+              healthOk = true;
+              break;
+            }
+          }
+        } catch (e) {
+          console.warn("Health check attempt failed", e);
+        }
+        await new Promise(r => setTimeout(r, 1000));
+      }
+
+      if (!healthOk) {
+        throw new Error("Backend server is not responding. Please wait a moment.");
+      }
+
+      const startTimestamp = new Date(startDateTime + 'Z').getTime();
+      const endTimestamp = new Date(endDateTime + 'Z').getTime();
+
+      const baseBody: any = {
+        mode: activeMode,
+        startTime: startTimestamp * 1000,
+        endTime: endTimestamp * 1000
+      };
+
+      let allHits: any[] = [];
+
+      // Helper for fetching with retries
+      const fetchWithRetry = async (body: any): Promise<any> => {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          const response = await fetch('/api/fetch-data', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+          });
+
+          if (!response.ok) {
+            const contentType = response.headers.get("content-type");
+            if (contentType && contentType.includes("application/json")) {
+              const errorData = await response.json().catch(() => ({}));
+              throw new Error(errorData.error || `Server error: ${response.status}`);
+            } else {
+              if (attempt < 2) { await new Promise(r => setTimeout(r, 1500)); continue; }
+              const text = await response.text();
+              throw new Error(`Server error (${response.status})`);
+            }
+          }
+          return await response.json();
+        }
+      };
+
+      if (sourceTab === 'csv' && csvBatch.length > 0) {
+        const CHUNK_SIZE = 10;
+        for (let i = 0; i < csvBatch.length; i += CHUNK_SIZE) {
+          const chunk = csvBatch.slice(i, i + CHUNK_SIZE);
+          const result = await fetchWithRetry({ ...baseBody, batch: chunk });
+          if (result.hits) allHits = [...allHits, ...result.hits];
+        }
+      } else if (sourceTab === 'user') {
+        const result = await fetchWithRetry({ ...baseBody, userIds });
+        allHits = result.hits || [];
+      } else {
+        // Specific Device Names
+        if (deviceNames.length > 20) {
+          const CHUNK_SIZE = 20;
+          for (let i = 0; i < deviceNames.length; i += CHUNK_SIZE) {
+            const chunk = deviceNames.slice(i, i + CHUNK_SIZE);
+            const result = await fetchWithRetry({ ...baseBody, deviceNames: chunk });
+            if (result.hits) allHits = [...allHits, ...result.hits];
+          }
+        } else {
+          const result = await fetchWithRetry({ ...baseBody, deviceNames });
+          allHits = result.hits || [];
+        }
+      }
+      
+      const batchMap: Map<string, { startTime: number, endTime: number }> | undefined = sourceTab === 'csv' && csvBatch.length > 0 
+        ? new Map()
+        : undefined;
+
+      if (batchMap && sourceTab === 'csv') {
+        csvBatch.forEach(b => {
+          if (b.deviceName) batchMap.set(b.deviceName, b);
+          if (b.userId) batchMap.set(b.userId, b);
+        });
+      }
+
+      const requestedDevices = sourceTab === 'csv'
+        ? csvBatch.map(b => b.deviceName || b.userId || '')
+        : sourceTab === 'device' ? deviceNames : undefined;
+
+      const processed = processDeviceData(
+        allHits, 
+        config, 
+        Date.now() / 1000,
+        { start: startTimestamp * 1000, end: endTimestamp * 1000 },
+        batchMap,
+        requestedDevices
+      );
+      setData(processed);
+
+      // Fetch Recorder Info and then FSR data for all devices
+      const fetchAllMetaData = async (devices: DeviceRecord[]) => {
+        console.log(`Fetching metadata for ${devices.length} devices...`);
+        
+        const CHUNK_SIZE = 10; // Process 10 devices at a time to avoid browser request limits
+        const recorderResults: any[] = [];
+        const fsrResults: any[] = [];
+
+        // Helper for fetching with retries
+        const fetchWithRetry = async (url: string, options: any = {}, retries = 2) => {
+          for (let i = 0; i <= retries; i++) {
+            try {
+              const response = await fetch(url, options);
+              if (response.ok) return response;
+              if (response.status === 429) { // Rate limited
+                await new Promise(resolve => setTimeout(resolve, 1000 * (i + 1)));
+                continue;
+              }
+            } catch (e) {
+              if (i === retries) throw e;
+              await new Promise(resolve => setTimeout(resolve, 500 * (i + 1)));
+            }
+          }
+          return null;
+        };
+
+        // Process in chunks
+        for (let i = 0; i < devices.length; i += CHUNK_SIZE) {
+          const chunk = devices.slice(i, i + CHUNK_SIZE);
+          
+          // 1. Fetch Recorder Info for chunk
+          const chunkRecorderResults = await Promise.all(chunk.map(async (device) => {
+            try {
+              const response = await fetchWithRetry(`/api/recorder-info?devicename=${device.devicename}`);
+              if (response && response.ok) {
+                const info = await response.json();
+                return { 
+                  devicename: device.devicename, 
+                  recorderId: info.RecorderId,
+                  ward: info.Ward,
+                  bed: info.Bed
+                };
+              }
+            } catch (e) {
+              console.error(`Error fetching recorder info for ${device.devicename}`, e);
+            }
+            return { devicename: device.devicename, recorderId: null, ward: null, bed: null };
+          }));
+          recorderResults.push(...chunkRecorderResults);
+
+          // 2. Fetch FSR data and properties for chunk
+          const chunkFsrResults = await Promise.all(chunk.map(async (device) => {
+            const info = chunkRecorderResults.find(r => r.devicename === device.devicename);
+            if (!device.analysisStart || !device.analysisEnd || !info?.recorderId) {
+              return { devicename: device.devicename, fsrData: [], fsrProperties: undefined };
+            }
+            
+            try {
+              const from = formatInTimeZone(device.analysisStart * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss");
+              const to = formatInTimeZone(device.analysisEnd * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss");
+              
+              // Fetch FSR Data using new Analysis logic
+              let fsrData = [];
+              try {
+                const fsrResponse = await fetchWithRetry(`/api/fsr-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`);
+                if (fsrResponse && fsrResponse.ok) {
+                  const rawData = await fsrResponse.json();
+                  fsrData = rawData.map((d: any) => ({
+                    ...d,
+                    FsrValue: d.fsr,
+                    unixTimestamp: d.time
+                  }));
+                }
+              } catch (e) {
+                console.error(`Error fetching FSR data for ${device.devicename}`, e);
+              }
+
+              // Fetch FSR Properties
+              let fsrProp: any = undefined;
+              try {
+                const propResponse = await fetchWithRetry(`/api/fsr-properties?deviceId=${info.recorderId}`);
+                if (propResponse && propResponse.ok) {
+                  fsrProp = await propResponse.json();
+                }
+              } catch (e) {
+                console.error(`Error fetching FSR properties for ${device.devicename}`, e);
+              }
+
+              const lowerThreshold = fsrProp ? fsrProp.FsrBaseline - fsrProp.FsrThreshold : null;
+              const fsrDataWithOccupancy = fsrData.map((d: any) => {
+                const val = d.FsrValue;
+                const isLow = lowerThreshold !== null && val < lowerThreshold;
+                return {
+                  ...d,
+                  isLowFsr: isLow,
+                  occupiedFsrValue: isLow ? null : val
+                };
+              });
+
+              return { devicename: device.devicename, fsrData: fsrDataWithOccupancy, fsrProperties: fsrProp };
+            } catch (e) {
+              console.error(`Error fetching FSR for ${device.devicename}`, e);
+            }
+            return { devicename: device.devicename, fsrData: [], fsrProperties: undefined };
+          }));
+          fsrResults.push(...chunkFsrResults);
+          
+          // 3. Fetch Deep Dive for chunk
+          const chunkDeepDiveResults = await Promise.all(chunk.map(async (device) => {
+            const info = chunkRecorderResults.find(r => r.devicename === device.devicename);
+            if (!device.analysisStart || !device.analysisEnd || !info?.recorderId) {
+              return { devicename: device.devicename, deepDive: null, operationalStatus: 'Inactive' as const };
+            }
+
+            try {
+              const pairLogsResponse = await fetchWithRetry(`/api/pair-logs?recorderId=${info.recorderId}`);
+              if (!pairLogsResponse || !pairLogsResponse.ok) return { devicename: device.devicename, deepDive: null, operationalStatus: 'Inactive' as const };
+              const pairLogs: PairLog[] = await pairLogsResponse.json();
+              
+              // State at end of duration
+              const analysisEndTime = device.analysisEnd;
+              const logsBeforeEnd = pairLogs.filter(l => new Date(l.CreatedAt).getTime() / 1000 <= analysisEndTime);
+              const stateAtEnd = logsBeforeEnd.length > 0 ? logsBeforeEnd[0] : (pairLogs.length > 0 ? pairLogs[pairLogs.length - 1] : null);
+              
+              const lastLog = pairLogs.length > 0 ? pairLogs[0] : null;
+
+              let userRecords: UserRecord[] = [];
+              
+              // 2. Fetch User Records using new OpenObserve Vitals logic
+              try {
+                const vitalsResponse = await fetchWithRetry(`/api/vitals-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`);
+                if (vitalsResponse && vitalsResponse.ok) {
+                  const rawVitals = await vitalsResponse.json();
+                  userRecords = (rawVitals || []).map((v: any) => ({
+                    Timestamp: v.time,
+                    HeartRate: v.HR === -1 ? null : v.HR,
+                    HeartRateConfidence: v.HRConf === -1 ? null : v.HRConf,
+                    BreathRate: v.BR === -1 ? null : v.BR,
+                    BreathRateConfidence: v.BRConf === -1 ? null : v.BRConf,
+                    BpDia: null,
+                    BpSys: null,
+                    SelectedHeartRate: v.HR === -1 ? null : v.HR,
+                    Spo2: null,
+                    UserId: stateAtEnd?.UserId || "unknown"
+                  }));
+                }
+              } catch (e) {
+                console.error(`Error fetching OpenObserve vitals for ${device.devicename}`, e);
+              }
+
+              // 3. Fallback to existing User Records if OpenObserve returned nothing and we have a UserId
+              if (userRecords.length === 0 && stateAtEnd?.UserId && stateAtEnd.Action === 'PAIRED') {
+                const fromStr = formatInTimeZone(device.analysisStart * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
+                const toStr = formatInTimeZone(device.analysisEnd * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
+                const recordsResponse = await fetchWithRetry(`/api/user-records?userId=${stateAtEnd.UserId}&from=${fromStr}&to=${toStr}`);
+                if (recordsResponse && recordsResponse.ok) {
+                  userRecords = await recordsResponse.json() || [];
+                }
+              }
+
+              const filteredRecords = (userRecords || []).filter(r => 
+                r.HeartRate !== null || 
+                r.BreathRate !== null || 
+                r.Spo2 !== null || 
+                r.BpSys !== null || 
+                r.BpDia !== null
+              );
+
+              const operationalStatus: 'Active' | 'Inactive' | 'Unpaired' = 
+                (!stateAtEnd || stateAtEnd.Action === 'UNPAIRED') 
+                  ? 'Unpaired' 
+                  : (filteredRecords.length > 0 ? 'Active' : 'Inactive');
+
+              return {
+                devicename: device.devicename,
+                operationalStatus,
+                deepDive: {
+                  lastPairLog: lastLog,
+                  pairLogs: pairLogs,
+                  userRecords: filteredRecords,
+                  isLoading: false,
+                  error: null
+                }
+              };
+            } catch (e) {
+              console.error(`Error fetching deep dive for ${device.devicename}`, e);
+            }
+            return { devicename: device.devicename, deepDive: null, operationalStatus: 'Inactive' as const };
+          }));
+
+          // Update state incrementally so user sees progress
+          setData(prev => prev.map(d => {
+            const recInfo = chunkRecorderResults.find(r => r.devicename === d.devicename);
+            const fsrInfo = chunkFsrResults.find(r => r.devicename === d.devicename);
+            const ddInfo = chunkDeepDiveResults.find(r => r.devicename === d.devicename);
+            
+            if (!recInfo && !fsrInfo && !ddInfo) return d;
+            
+            return { 
+              ...d, 
+              recorderId: recInfo?.recorderId || d.recorderId,
+              ward: recInfo?.ward || d.ward,
+              bed: recInfo?.bed || d.bed,
+              fsrData: fsrInfo?.fsrData || d.fsrData,
+              fsrProperties: fsrInfo?.fsrProperties || d.fsrProperties,
+              deepDive: ddInfo?.deepDive || d.deepDive,
+              operationalStatus: ddInfo?.operationalStatus || d.operationalStatus,
+              vitalCount: ddInfo?.deepDive ? ddInfo.deepDive.userRecords.length : d.vitalCount
+            };
+          }));
+
+          // Small pause between chunks to let browser breathe
+          if (i + CHUNK_SIZE < devices.length) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+          }
+        }
+      };
+
+      if (processed.length > 0) {
+        fetchAllMetaData(processed);
+      }
+    } catch (error: any) {
+      console.error("Fetch error:", error);
+      alert(error.message || "Failed to fetch data from server. Please check your connection and credentials.");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const getStatusVariant = (status: DeviceStatus) => {
+    switch (status) {
+      case 'Healthy': return 'success';
+      case 'Critical': return 'red';
+      case 'Warning': return 'warning';
+      case 'Offline': return 'red';
+      case 'Low Confidence': return 'purple';
+      case 'Low FSR (Not Occupied)': return 'yellow';
+      case 'Sheet Disconnected': return 'red';
+      case 'WiFi Disconnected': return 'orange';
+      case 'No Compute Logs': return 'zinc';
+      case 'File Stuck': return 'indigo';
+      case 'No Logs Found': return 'orange';
+      case 'Fetch Error': return 'red';
+      default: return 'zinc';
+    }
+  };
+
+  const getEventY = (type: string) => {
+    switch (type) {
+      case 'low_confidence': return 5;
+      case 'low_fsr': return 4;
+      case 'disconnect': return 3;
+      case 'wifi_issue': return 2;
+      case 'file_stuck': return 1;
+      default: return 0;
+    }
+  };
+
+  const ISSUE_COLORS = {
+    'Sheet Disconnected': '#ef4444', // red-500
+    'WiFi Disconnected': '#f97316', // orange-500
+    'Weak WiFi': '#fbbf24',         // amber-400
+    'File Stuck': '#6366f1',        // indigo-500
+    'No Compute Logs': '#71717a',   // zinc-500
+    'Low FSR (Not Occupied)': '#eab308',           // yellow-500
+    'Low Confidence': '#a855f7',    // purple-500
+    'WiFi Issue': '#f97316',        // orange-500
+  };
+
+  const getEventColor = (type: string) => {
+    switch (type) {
+      case 'low_confidence': return ISSUE_COLORS['Low Confidence'];
+      case 'low_fsr': return ISSUE_COLORS['Low FSR (Not Occupied)'];
+      case 'disconnect': return ISSUE_COLORS['Sheet Disconnected'];
+      case 'wifi_issue': return ISSUE_COLORS['WiFi Issue'];
+      case 'file_stuck': return ISSUE_COLORS['File Stuck'];
+      default: return '#71717a';
+    }
+  };
+
+  const timelineData = useMemo(() => {
+    if (!selectedDevice) return [];
+    return selectedDevice.events.map(e => ({
+      ...e,
+      y: getEventY(e.type)
+    }));
+  }, [selectedDevice]);
+
+  return (
+    <div className="min-h-screen bg-zinc-50 text-zinc-900 font-sans selection:bg-emerald-500/30">
+      {/* Header */}
+      <header className="sticky top-0 z-30 bg-white/80 backdrop-blur-md border-b border-zinc-200 px-6 py-4 flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 bg-white rounded-lg flex items-center justify-center shadow-sm border border-zinc-100 overflow-hidden">
+            <img 
+              src="https://www.dozee.ai/wp-content/uploads/2021/04/dozee-logo.png" 
+              alt="Logo" 
+              className="w-8 h-8 object-contain"
+              referrerPolicy="no-referrer"
+            />
+          </div>
+          <div>
+            <h1 className="text-xl font-bold tracking-tight">Dozee Observability</h1>
+            <p className="text-xs text-zinc-500 font-medium uppercase tracking-wider">Device Health & Connectivity Monitor</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-4">
+          {auth.currentUser && (
+            <div className="hidden md:flex items-center gap-3 pr-4 border-r border-zinc-200">
+              <div className="text-right">
+                <div className="text-[10px] font-bold text-zinc-900 leading-none">{auth.currentUser.displayName}</div>
+                <div className="text-[9px] text-zinc-400 mt-0.5">{auth.currentUser.email}</div>
+              </div>
+              {auth.currentUser.photoURL ? (
+                <img src={auth.currentUser.photoURL} alt="" className="w-8 h-8 rounded-full border border-zinc-200" />
+              ) : (
+                <div className="w-8 h-8 rounded-full bg-zinc-100 flex items-center justify-center text-zinc-400">
+                  <User size={16} />
+                </div>
+              )}
+            </div>
+          )}
+          <button 
+            onClick={onNavigateToFacility}
+            className="flex items-center gap-2 px-3 py-2 bg-emerald-600 text-white hover:bg-emerald-700 rounded-lg transition-colors text-xs font-bold shadow-sm"
+          >
+            <Building2 size={16} />
+            Facility Health
+          </button>
+          <button 
+            onClick={handleExportCSV}
+            disabled={data.length === 0}
+            className="flex items-center gap-2 px-3 py-2 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors text-xs font-bold"
+          >
+            <Upload size={16} className="rotate-180" />
+            Export CSV
+          </button>
+          <button 
+            onClick={() => setIsConfigOpen(true)}
+            className="p-2 hover:bg-zinc-100 rounded-lg transition-colors text-zinc-500"
+          >
+            <Settings size={20} />
+          </button>
+          {data.length > 0 && (
+            <button 
+              onClick={() => setData([])}
+              className="flex items-center gap-1 px-2 py-2 hover:bg-zinc-100 rounded-lg transition-colors text-zinc-500 hover:text-zinc-900 group"
+              title="Back to Search / Clear Data"
+            >
+              <X size={20} />
+              <span className="text-xs font-medium hidden sm:inline">Back</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto p-6 space-y-8">
+        {data.length === 0 ? (
+          <div className="max-w-2xl mx-auto space-y-8 py-12">
+            <div className="text-center space-y-2">
+              <h2 className="text-3xl font-bold tracking-tight">Technical Analysis</h2>
+              <p className="text-zinc-500">Source devices by name, user ID mapping, or CSV batch.</p>
+            </div>
+
+            <Card className="overflow-hidden border-zinc-200 shadow-xl">
+              <div className="p-6 space-y-6">
+                {/* Custom Time Range Section */}
+                <div className="p-4 bg-zinc-50/50 rounded-2xl border border-zinc-100 flex gap-4">
+                  <div className="flex-1">
+                    <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 mb-2 block">
+                      Start Range (UTC)
+                    </label>
+                    <input 
+                      type="datetime-local"
+                      value={startDateTime}
+                      onChange={(e) => setStartDateTime(e.target.value)}
+                      className="w-full px-4 py-2 bg-white border border-zinc-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all font-medium"
+                    />
+                  </div>
+                  <div className="flex-1">
+                    <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 mb-2 block">
+                      End Range (UTC)
+                    </label>
+                    <input 
+                      type="datetime-local"
+                      value={endDateTime}
+                      onChange={(e) => setEndDateTime(e.target.value)}
+                      className="w-full px-4 py-2 bg-white border border-zinc-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all font-medium"
+                    />
+                  </div>
+                </div>
+
+                {/* Source Selection Tabs */}
+                <div className="flex gap-2 p-1 bg-zinc-100 rounded-2xl">
+                  {[
+                    { id: 'device', label: 'Device Names', icon: <Database size={16} /> },
+                    { id: 'user', label: 'User IDs', icon: <User size={16} /> },
+                    { id: 'csv', label: 'CSV Upload', icon: <FileText size={16} /> },
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      onClick={() => setSourceTab(tab.id as any)}
+                      className={cn(
+                        "flex-1 flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs font-bold transition-all",
+                        sourceTab === tab.id 
+                          ? "bg-white text-zinc-900 shadow-sm" 
+                          : "text-zinc-500 hover:text-zinc-700"
+                      )}
+                    >
+                      {tab.icon}
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="min-h-[200px]">
+                  {sourceTab === 'device' && (
+                    <div className="space-y-4">
+                      <div className="flex justify-between items-center">
+                        <div className="flex items-center gap-2">
+                          <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 block">
+                            Specific Device Names
+                          </label>
+                          {initialDevices && initialDevices.length > 0 && deviceInput === initialDevicesString && (
+                            <Badge variant="indigo">From Master Inventory</Badge>
+                          )}
+                        </div>
+                        <InfoIcon text="Enter device names separated by commas, spaces, or new lines." />
+                      </div>
+                      <div className="relative group">
+                        <textarea 
+                          value={deviceInput}
+                          onChange={(e) => setDeviceInput(e.target.value)}
+                          placeholder="DOZ-10078, DOZ-10110..."
+                          className="w-full h-36 px-4 py-8 bg-white border border-zinc-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all resize-none font-mono"
+                        />
+                        <button 
+                          onClick={() => window.dispatchEvent(new CustomEvent('NAVIGATE_TO_INVENTORY'))}
+                          className="absolute right-4 bottom-4 p-2 bg-zinc-900 text-white rounded-lg opacity-0 group-hover:opacity-100 transition-all flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider"
+                        >
+                          <Database size={14} />
+                          Browse Master List
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {sourceTab === 'user' && (
+                    <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2 duration-300">
+                      <div className="flex justify-between items-center">
+                        <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 block">
+                          User IDs (UUID)
+                        </label>
+                        <InfoIcon text="Automatically resolve these User IDs to associated devices found in the selected duration." />
+                      </div>
+                      <textarea 
+                        value={userInput}
+                        onChange={(e) => setUserInput(e.target.value)}
+                        placeholder="eaa2cc7e-0aeb-4933-a838-1e5241ab7cf9..."
+                        className="w-full h-36 px-4 py-3 bg-white border border-zinc-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all resize-none font-mono"
+                      />
+                      <p className="text-[10px] text-zinc-400 italic">Analysis will run on all devices linked to these users during the specified time range.</p>
+                    </div>
+                  )}
+
+                  {sourceTab === 'csv' && (
+                    <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2 duration-300">
+                      <div className="flex justify-between items-center">
+                        <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 block">
+                          Batch File Process
+                        </label>
+                        <InfoIcon text="Upload a CSV with columns: devicename, start_time, end_time" />
+                      </div>
+                      <div 
+                        onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+                        onDragLeave={() => setIsDragging(false)}
+                        onDrop={(e) => { e.preventDefault(); setIsDragging(false); handleFileUpload(e); }}
+                        className={cn(
+                          "border-2 border-dashed rounded-2xl h-36 flex flex-col items-center justify-center gap-2 transition-all cursor-pointer bg-zinc-50/30",
+                          isDragging ? "border-emerald-500 bg-emerald-50" : "border-zinc-200 hover:border-zinc-300",
+                          csvBatch.length > 0 && "border-emerald-500 bg-emerald-50/20"
+                        )}
+                        onClick={() => document.getElementById('csv-upload')?.click()}
+                      >
+                        <input id="csv-upload" type="file" accept=".csv" className="hidden" onChange={handleFileUpload} />
+                        <FileText className={cn("w-10 h-10", csvBatch.length > 0 ? "text-emerald-500" : "text-zinc-200")} />
+                        <div className="text-center px-4">
+                          <p className="text-sm font-bold">
+                            {csvBatch.length > 0 ? `${csvBatch.length} devices loaded` : "Click or drag CSV here"}
+                          </p>
+                          <p className="text-[10px] text-zinc-400 mt-1">Expected columns: devicename, start_time, end_time</p>
+                        </div>
+                        {csvBatch.length > 0 && (
+                          <button 
+                            onClick={(e) => { e.stopPropagation(); setCsvBatch([]); }}
+                            className="mt-2 text-[10px] font-bold text-rose-500 hover:underline"
+                          >
+                            Clear Batch
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <button 
+                  onClick={() => handleFetchData()}
+                  disabled={isLoading || (sourceTab === 'device' && deviceInput.trim() === '') || (sourceTab === 'user' && userInput.trim() === '') || (sourceTab === 'csv' && csvBatch.length === 0)}
+                  className={cn(
+                    "w-full py-4 rounded-2xl font-bold flex items-center justify-center gap-2 transition-all shadow-xl mt-4",
+                    isLoading 
+                      ? "bg-zinc-100 text-zinc-400 cursor-not-allowed" 
+                      : "bg-zinc-900 text-white hover:bg-black shadow-zinc-900/20"
+                  )}
+                >
+                  {isLoading ? (
+                    <RefreshCw className="animate-spin" size={20} />
+                  ) : (
+                    <>
+                      <Activity size={20} />
+                      Analyze & Identify Issues
+                    </>
+                  )}
+                </button>
+              </div>
+            </Card>
+          </div>
+        ) : (
+          <>
+            {/* Stats Grid */}
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-8 gap-4">
+              <StatCard label="Total Devices" value={stats.totalDevices} icon={<Database size={20} />} />
+              <StatCard 
+                label="Low Confidence" 
+                value={stats.lowConfidenceDevices} 
+                icon={<AlertTriangle size={20} />} 
+                variant="purple" 
+                tooltip="Related to outside noise or resident not properly on bed."
+              />
+              <StatCard 
+                label="Low FSR (Not Occupied)" 
+                value={stats.lowFsrDevices} 
+                icon={<AlertTriangle size={20} />} 
+                variant="yellow" 
+                tooltip="Resident not on bed, incorrect placement, or threshold issues."
+              />
+              <StatCard 
+                label="No Compute Logs" 
+                value={stats.noLogsDevices} 
+                icon={<WifiOff size={20} />} 
+                variant="zinc" 
+                tooltip="No compute logs, sheet disconnected, or file stuck issue. May be due to no wifi, discharge, or powered off."
+              />
+              <StatCard 
+                label="No Logs Found" 
+                value={stats.noLogsFoundDevices} 
+                icon={<SearchX size={20} />} 
+                variant="orange" 
+                tooltip="Absolutely no logs (system or compute) found for this device in the selected window."
+              />
+              <StatCard 
+                label="Sheet Disconnected" 
+                value={stats.sheetDisconnectedDevices} 
+                icon={<WifiOff size={20} />} 
+                variant="red" 
+                tooltip="Primary reason. Field team needs to go and check connection."
+              />
+              <StatCard 
+                label="WiFi Disconnected" 
+                value={stats.wifiDisconnectedDevices} 
+                icon={<WifiOff size={20} />} 
+                variant="orange" 
+                tooltip="Device is disconnected from WiFi (NO_WIFI, NO_SETUP, WRONG_PASSWORD)."
+              />
+              <StatCard 
+                label="File Stuck" 
+                value={stats.fileStuckDevices} 
+                icon={<FileText size={20} />} 
+                variant="indigo" 
+                tooltip="Sheet is connected but pod is not sending data. Probably resetting the SD card will solve."
+              />
+              <StatCard 
+                label="Active" 
+                value={stats.activeDevices} 
+                icon={<Check size={20} />} 
+                variant="success" 
+                tooltip="Devices that have recorded at least one vital (HR/BR) in the analysis window."
+              />
+              <StatCard 
+                label="Unpaired" 
+                value={stats.unpairedDevices} 
+                icon={<Unlink size={20} />} 
+                variant="red" 
+                tooltip="Devices that are not currently paired to any user."
+              />
+              <StatCard 
+                label="Inactive" 
+                value={stats.inactiveDevices} 
+                icon={<X size={20} />} 
+                variant="zinc" 
+                tooltip="Devices that are connected (paired) but have not recorded any vitals in the analysis window."
+              />
+            </div>
+
+            <div className="grid lg:grid-cols-3 gap-8">
+              {/* Table Section */}
+              <div className="lg:col-span-2 space-y-4">
+                <div className="flex flex-col sm:flex-row gap-4 justify-between items-start sm:items-center">
+                  <div className="flex flex-col">
+                    <h3 className="text-lg font-bold">Device Inventory</h3>
+                    <p className="text-[10px] text-zinc-400 flex items-center gap-1">
+                      <Clock size={10} />
+                      All times are displayed in UTC.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 w-full sm:w-auto flex-wrap">
+                    <div className="flex bg-zinc-100 p-0.5 rounded-lg border border-zinc-200">
+                      {(['All', 'Active', 'Inactive', 'Unpaired'] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          onClick={() => setActiveFilter(mode)}
+                          className={cn(
+                            "px-2 py-1 rounded text-[10px] font-bold transition-all",
+                            activeFilter === mode 
+                              ? "bg-white text-emerald-600 shadow-sm" 
+                              : "text-zinc-500 hover:text-zinc-700"
+                          )}
+                        >
+                          {mode}
+                        </button>
+                      ))}
+                    </div>
+                    <select 
+                      value={statusFilter}
+                      onChange={(e) => setStatusFilter(e.target.value as any)}
+                      className="px-3 py-1 bg-white border border-zinc-200 rounded-lg text-xs font-medium focus:ring-1 focus:ring-emerald-500 outline-none transition-all"
+                    >
+                      <option value="All">All Issues</option>
+                      <option value="Low Confidence">Low Confidence</option>
+                      <option value="Low FSR (Not Occupied)">Low FSR (Not Occupied)</option>
+                      <option value="Sheet Disconnected">Sheet Disconnected</option>
+                      <option value="WiFi Disconnected">WiFi Disconnected</option>
+                      <option value="File Stuck">File Stuck</option>
+                      <option value="No Compute Logs">No Compute Logs</option>
+                      <option value="No Logs Found">No Logs Found</option>
+                    </select>
+                    <div className="relative flex-1 sm:w-48">
+                      <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400" size={14} />
+                      <input 
+                         type="text" 
+                         placeholder="Search..."
+                         value={localSearchTerm}
+                         onChange={(e) => setLocalSearchTerm(e.target.value)}
+                         className="w-full pl-9 pr-3 py-1 bg-white border border-zinc-200 rounded-lg text-sm focus:ring-1 focus:ring-emerald-500 outline-none transition-all"
+                       />
+                     </div>
+                  </div>
+                </div>
+
+                <Card className="h-[600px] flex flex-col">
+                  <TableVirtuoso
+                    data={filteredData}
+                    fixedHeaderContent={() => (
+                      <tr className="bg-zinc-50 text-zinc-500 text-xs uppercase tracking-wider font-semibold text-left border-b border-zinc-200">
+                        <th className="px-6 py-4 bg-zinc-50">Device / Organization</th>
+                        <th className="px-6 py-4 bg-zinc-50">Analysis Window</th>
+                        <th className="px-6 py-4 bg-zinc-50">Status</th>
+                        <th className="px-6 py-4 bg-zinc-50">Timeline Preview</th>
+                        <th className="px-6 py-4 bg-zinc-50">FSR Preview</th>
+                        <th className="px-6 py-4 bg-zinc-50">Issues</th>
+                        <th className="px-6 py-4 bg-zinc-50"></th>
+                      </tr>
+                    )}
+                    itemContent={(index, device) => (
+                      <>
+                        <td className="px-6 py-4 border-b border-zinc-100">
+                          <div className="flex items-center gap-2">
+                            <div className="font-medium">{device.devicename}</div>
+                            <div className="relative flex h-2 w-2">
+                              {device.operationalStatus === 'Active' && (
+                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                              )}
+                              <span className={cn(
+                                "relative inline-flex rounded-full h-2 w-2",
+                                device.operationalStatus === 'Active' ? "bg-emerald-500" : 
+                                device.operationalStatus === 'Unpaired' ? "bg-rose-500" : "bg-zinc-300"
+                              )} title={device.operationalStatus}></span>
+                            </div>
+                          </div>
+                          {device.ward && device.bed && (
+                            <div className="text-[10px] font-bold text-emerald-600">
+                              {device.ward} | Bed {device.bed}
+                            </div>
+                          )}
+                          <div className="text-[10px] text-zinc-500 truncate max-w-[150px]" title={device.orgName}>
+                            {device.orgName}
+                          </div>
+                          <div className="text-[10px] text-zinc-400">
+                            Last Upload: {device.lastUploadTime ? formatInTimeZone(device.lastUploadTime * 1000, 'UTC', 'MMM d, HH:mm') : 'N/A'}
+                          </div>
+                          <div className="text-[10px] text-zinc-400">
+                            Last Seen: {device.lastSeenLog ? formatInTimeZone(device.lastSeenLog * 1000, 'UTC', 'MMM d, HH:mm') : 'N/A'}
+                          </div>
+                          {device.allUserIds && device.allUserIds.split(' | ').length > 1 && (
+                            <div className="mt-1">
+                              <Badge variant="purple">User ID Change</Badge>
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-6 py-4 border-b border-zinc-100">
+                          <div className="text-[10px] font-bold text-zinc-600">
+                            {device.analysisStart ? formatInTimeZone(device.analysisStart * 1000, 'UTC', 'MMM d, HH:mm') : 'N/A'}
+                          </div>
+                          <div className="text-[10px] text-zinc-400">
+                            to {device.analysisEnd ? formatInTimeZone(device.analysisEnd * 1000, 'UTC', 'MMM d, HH:mm') : 'N/A'}
+                          </div>
+                        </td>
+                        <td className="px-6 py-4 border-b border-zinc-100">
+                          <Badge variant={getStatusVariant(device.status)}>{device.status}</Badge>
+                        </td>
+                        <td className="px-6 py-4 border-b border-zinc-100">
+                          <div className="w-40 h-8 bg-zinc-50 rounded border border-zinc-100 relative overflow-hidden">
+                            {device.events.length > 0 ? (
+                              (() => {
+                                const min = device.events[0].timestamp;
+                                const max = device.events[device.events.length - 1].timestamp;
+                                const range = max - min || 1;
+                                const filteredEvents = device.events.length > 25 ? downsampleDataList(device.events, 25) : device.events;
+                                return filteredEvents.map((e, i) => (
+                                  <div 
+                                    key={i} 
+                                    className="absolute w-1 h-4 top-1/2 -translate-y-1/2 rounded-full opacity-60 hover:opacity-100 transition-opacity" 
+                                    style={{ 
+                                      left: `${((e.timestamp - min) / range) * 95}%`,
+                                      backgroundColor: getEventColor(e.type) 
+                                    }}
+                                    title={`${formatInTimeZone(e.timestamp * 1000, 'UTC', 'MMM d, HH:mm')}: ${e.text}`}
+                                  />
+                                ));
+                              })()
+                            ) : (
+                              <div className="flex items-center justify-center h-full">
+                                <span className="text-[10px] text-zinc-400">No events</span>
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-6 py-4 border-b border-zinc-100">
+                          <div className="w-40 h-8 bg-zinc-50 rounded border border-zinc-100 relative overflow-hidden flex items-center justify-center">
+                            <Sparkline data={device.fsrData} properties={device.fsrProperties} />
+                          </div>
+                        </td>
+                        <td className="px-6 py-4 border-b border-zinc-100">
+                          <div className="flex flex-col gap-1">
+                            {device.issues.length > 0 ? (
+                              device.issues.map((issue, idx) => (
+                                <span key={idx} className="text-rose-500 text-[10px] font-medium flex items-center gap-1 whitespace-nowrap">
+                                  <AlertTriangle size={10} />
+                                  {issue}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="text-zinc-400 text-[10px]">No issues</span>
+                            )}
+                            {(device.weak_wifi_count || 0) > 0 && (
+                              <div className="mt-1">
+                                <Badge variant="orange">Weak WiFi ({device.weak_wifi_count})</Badge>
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-6 py-4 border-b border-zinc-100 text-right">
+                          <ChevronRight size={18} className="text-zinc-300 group-hover:text-emerald-500 transition-colors" />
+                        </td>
+                      </>
+                    )}
+                    components={{
+                      Table: (props) => <table {...props} className="w-full text-left border-collapse" />,
+                      TableRow: (props) => {
+                        const device = props.item;
+                        return (
+                          <tr 
+                            {...props}
+                            onClick={() => handleDeviceSelect(device)}
+                            className={cn(
+                              "group cursor-pointer hover:bg-zinc-50 transition-colors",
+                              selectedDevice === device && "bg-emerald-50"
+                            )}
+                          />
+                        );
+                      }
+                    }}
+                  />
+                </Card>
+              </div>
+
+              {/* Insights Panel */}
+              <div className="space-y-6">
+                <h3 className="text-lg font-bold">Issue Insights</h3>
+                
+                {/* Distribution Pie Chart */}
+                <Card className="p-6">
+                  <h4 className="text-sm font-bold uppercase tracking-wider text-zinc-500 mb-4">Issue Distribution</h4>
+                  <div className="h-48">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        {(() => {
+                          const chartData = [
+                            { name: 'Low Confidence', value: data.filter(d => d.status === 'Low Confidence').length, color: ISSUE_COLORS['Low Confidence'] },
+                            { name: 'Low FSR (Not Occupied)', value: data.filter(d => d.status === 'Low FSR (Not Occupied)').length, color: ISSUE_COLORS['Low FSR (Not Occupied)'] },
+                            { name: 'Sheet Disconnected', value: data.filter(d => d.status === 'Sheet Disconnected').length, color: ISSUE_COLORS['Sheet Disconnected'] },
+                            { name: 'WiFi Issues', value: data.filter(d => d.status === 'WiFi Disconnected' || d.status === 'Weak WiFi').length, color: ISSUE_COLORS['WiFi Disconnected'] },
+                            { name: 'File Stuck', value: data.filter(d => d.status === 'File Stuck').length, color: ISSUE_COLORS['File Stuck'] },
+                            { name: 'No Compute Logs', value: data.filter(d => d.status === 'No Compute Logs').length, color: ISSUE_COLORS['No Compute Logs'] },
+                          ].filter(d => d.value > 0);
+
+                          return (
+                            <Pie
+                              data={chartData}
+                              cx="50%"
+                              cy="50%"
+                              innerRadius={50}
+                              outerRadius={70}
+                              paddingAngle={5}
+                              dataKey="value"
+                            >
+                              {chartData.map((entry, index) => (
+                                <Cell key={`cell-${index}`} fill={entry.color} />
+                              ))}
+                            </Pie>
+                          );
+                        })()}
+                        <Tooltip 
+                          contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
+                        />
+                        <Legend verticalAlign="bottom" height={36} wrapperStyle={{ fontSize: '10px', textTransform: 'uppercase', fontWeight: 'bold' }} />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+                </Card>
+
+                {/* Activity Pie Chart */}
+                <Card className="p-6">
+                  <h4 className="text-sm font-bold uppercase tracking-wider text-zinc-500 mb-4">Activity Overview</h4>
+                  <div className="h-48">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        {(() => {
+                          const chartData = [
+                            { name: 'Active', value: stats.activeDevices, color: '#10b981' },
+                            { name: 'Inactive', value: stats.inactiveDevices, color: '#d4d4d8' },
+                            { name: 'Unpaired', value: stats.unpairedDevices, color: '#ef4444' },
+                          ].filter(d => d.value > 0);
+
+                          return (
+                            <Pie
+                              data={chartData}
+                              cx="50%"
+                              cy="50%"
+                              innerRadius={50}
+                              outerRadius={70}
+                              paddingAngle={5}
+                              dataKey="value"
+                            >
+                              {chartData.map((entry, index) => (
+                                <Cell key={`cell-${index}`} fill={entry.color} />
+                              ))}
+                            </Pie>
+                          );
+                        })()}
+                        <Tooltip 
+                          contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
+                        />
+                        <Legend verticalAlign="bottom" height={36} wrapperStyle={{ fontSize: '10px', textTransform: 'uppercase', fontWeight: 'bold' }} />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+                </Card>
+              </div>
+            </div>
+            {/* Methodology Section */}
+            <section className="pt-12 border-t border-zinc-200">
+              <div className="max-w-4xl space-y-12">
+                <div>
+                  <h3 className="text-xl font-bold mb-4 flex items-center gap-2">
+                    <HelpCircle className="text-emerald-500" />
+                    Technical Methodology Summary
+                  </h3>
+                  <div className="p-6 bg-emerald-50/50 rounded-2xl border border-emerald-100 text-emerald-900 leading-relaxed">
+                    This dashboard provides a unified view of device health by correlating raw system logs from OpenObserve with actual vital records from the Vital API. It identifies root causes of data gaps—ranging from physical disconnects (Sheet Disconnected) to algorithmic low confidence—by analyzing thousands of log entries per device within a custom timeframe. The "Deep Dive" feature automatically traces a device's recorder ID to the currently paired user to verify if vitals were successfully processed at the server level, even when local compute logs appear problematic.
+                  </div>
+                </div>
+
+                <div className="grid md:grid-cols-2 gap-12 text-sm text-zinc-600">
+                  <div className="space-y-6">
+                    <div>
+                      <h4 className="font-bold text-zinc-900 mb-2 flex items-center gap-2">
+                        <Database size={16} className="text-zinc-400" />
+                        Log Ingestion & Analysis
+                      </h4>
+                      <p>The system queries the <span className="font-mono bg-zinc-100 px-1 rounded">SIGMA_DOZEE_LOGS</span> index in OpenObserve. It filters for specific app names (<span className="font-mono text-xs">computeworker, pod, postcompute</span>) and tags (<span className="font-mono text-xs">alert</span>) to reconstruct a device's operational history.</p>
+                      <ul className="mt-3 space-y-2">
+                        <li className="flex gap-2">
+                          <span className="shrink-0 w-1.5 h-1.5 rounded-full bg-emerald-500 mt-1.5" />
+                          <span><span className="font-bold text-zinc-800">Timeline Consolidation:</span> Identical alerts within {config.duplicateMergeWindow}s are merged to reduce noise while preserving the frequency count.</span>
+                        </li>
+                        <li className="flex gap-2">
+                          <span className="shrink-0 w-1.5 h-1.5 rounded-full bg-emerald-500 mt-1.5" />
+                          <span><span className="font-bold text-zinc-800">SQL-on-Logs:</span> Uses complex CASE statements to aggregate disconnects, WiFi RSSI drops, and upload errors directly at the query layer for performance.</span>
+                        </li>
+                      </ul>
+                    </div>
+                    
+                    <div>
+                      <h4 className="font-bold text-zinc-900 mb-2 flex items-center gap-2">
+                        <Activity size={16} className="text-zinc-400" />
+                        Vital Availability (Server-Side)
+                      </h4>
+                      <p>Unlike previous versions that relied solely on local <code>postcompute</code> logs, this system performs a high-fidelity "Deep Dive":</p>
+                      <ol className="mt-2 space-y-2 list-decimal list-inside ml-1">
+                        <li>Resolves <span className="font-bold">Device Name</span> → <span className="font-bold">RecorderId</span> (Internal API).</li>
+                        <li>Retrieves most recent <span className="font-bold">Pairing Event</span> for that Recorder during the analysis window.</li>
+                        <li>Fetches actual <span className="font-bold">HR/BR/SpO2</span> records for that <span className="font-bold">UserId</span> via the Vital API.</li>
+                        <li>The <span className="font-bold uppercase text-[10px]">Active</span> status is only granted if valid vitals exist in the server records.</li>
+                      </ol>
+                    </div>
+                  </div>
+
+                  <div className="space-y-6">
+                    <div>
+                      <h4 className="font-bold text-zinc-900 mb-2 flex items-center gap-2">
+                        <AlertTriangle size={16} className="text-zinc-400" />
+                        Hierarchical Status Logic
+                      </h4>
+                      <p>Primary status is determined by evaluating issues in order of operational impact:</p>
+                      <div className="mt-4 space-y-3">
+                        <div className="flex items-center gap-3">
+                          <div className="w-1.5 h-8 rounded-full bg-red-500" />
+                          <div>
+                            <div className="text-[10px] font-bold uppercase text-zinc-400">P0: Connection</div>
+                            <div className="text-zinc-800 font-medium">Sheet Disconnected / WiFi Disconnected</div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <div className="w-1.5 h-8 rounded-full bg-indigo-500" />
+                          <div>
+                            <div className="text-[10px] font-bold uppercase text-zinc-400">P1: Pipeline</div>
+                            <div className="text-zinc-800 font-medium">File Stuck / No Compute Logs</div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <div className="w-1.5 h-8 rounded-full bg-purple-500" />
+                          <div>
+                            <div className="text-[10px] font-bold uppercase text-zinc-400">P2: Algorithmic</div>
+                            <div className="text-zinc-800 font-medium">Low FSR / Low Confidence</div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="p-4 bg-zinc-900 rounded-2xl text-zinc-400 text-xs font-mono">
+                      <div className="text-emerald-400 mb-2">// Optimized CSV Engine</div>
+                      <div>Processing batch of 25 devices...</div>
+                      <div>Grouping by analysis window...</div>
+                      <div>Parallel workers initialized (Limit: 5)...</div>
+                      <div className="mt-1 text-zinc-500">Querying OpenObserve... OK</div>
+                      <div className="text-zinc-500">Cross-referencing Vital API... OK</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </>
+        )}
+      </main>
+
+      {/* Device Detail Overlay */}
+      <AnimatePresence>
+        {selectedDevice && (
+          <motion.div 
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => setSelectedDevice(null)}
+          >
+            <motion.div 
+              initial={{ opacity: 0, scale: 0.9, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.9, y: 20 }}
+              transition={{ type: 'spring', damping: 25, stiffness: 300 }}
+              className="w-full max-w-5xl max-h-[90vh] bg-white rounded-[32px] shadow-2xl overflow-y-auto"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="p-8">
+                <div className="flex justify-end sticky top-0 bg-white/80 backdrop-blur-md z-10 -m-8 p-8 mb-4">
+                  <button 
+                    onClick={() => setSelectedDevice(null)}
+                    className="p-2 hover:bg-zinc-100 rounded-full transition-colors"
+                  >
+                    <X size={24} />
+                  </button>
+                </div>
+                <div className="mt-8">
+                  <DeviceDetail device={selectedDevice} />
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Config Modal */}
+      <AnimatePresence>
+        {isConfigOpen && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <motion.div 
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="bg-white rounded-3xl p-8 max-w-xl w-full shadow-2xl border border-zinc-200 overflow-y-auto max-h-[90vh]"
+            >
+              <div className="flex justify-between items-center mb-6">
+                <h2 className="text-xl font-bold flex items-center gap-2">
+                  <Settings size={22} className="text-zinc-600 animate-spin-slow" />
+                  System Settings & Sync
+                </h2>
+                <button onClick={() => setIsConfigOpen(false)} className="p-2 hover:bg-zinc-100 rounded-full cursor-pointer transition-all">
+                  <X size={20} />
+                </button>
+              </div>
+
+              {/* Settings Tab Headers */}
+              <div className="flex border-b border-zinc-100 mb-6 gap-6">
+                <button
+                  onClick={() => {
+                    setSettingsTab('thresholds');
+                    setSyncStatusMsg(null);
+                  }}
+                  className={`pb-3 text-xs font-black uppercase tracking-widest transition-all cursor-pointer border-b-2 bg-transparent outline-none ${
+                    settingsTab === 'thresholds'
+                      ? 'border-zinc-800 text-zinc-950 font-black'
+                      : 'border-transparent text-zinc-400 font-bold hover:text-zinc-650'
+                  }`}
+                >
+                  Analysis Parameters
+                </button>
+                <button
+                  onClick={() => {
+                    setSettingsTab('grounding');
+                    setSyncStatusMsg(null);
+                  }}
+                  className={`pb-3 text-xs font-black uppercase tracking-widest transition-all cursor-pointer border-b-2 bg-transparent outline-none ${
+                    settingsTab === 'grounding'
+                      ? 'border-zinc-800 text-zinc-950 font-black'
+                      : 'border-transparent text-zinc-400 font-bold hover:text-zinc-650'
+                  }`}
+                >
+                  AI Grounding Sources
+                </button>
+              </div>
+
+              {/* Tab 1: Analysis Parameters */}
+              {settingsTab === 'thresholds' && (
+                <div className="space-y-6">
+                  <ConfigField 
+                    label="Deduplication Window" 
+                    description="Merge identical events within this timeframe."
+                    value={config.duplicateMergeWindow}
+                    unit="seconds"
+                    onChange={(v) => setConfig({ ...config, duplicateMergeWindow: v })}
+                  />
+                  <ConfigField 
+                    label="Offline Threshold" 
+                    description="Mark device as offline if no logs for this long."
+                    value={config.offlineThreshold}
+                    unit="minutes"
+                    onChange={(v) => setConfig({ ...config, offlineThreshold: v })}
+                  />
+                  <ConfigField 
+                    label="Alert Frequency" 
+                    description="Flag device if alerts exceed this count."
+                    value={config.alertFrequencyThreshold}
+                    unit="alerts"
+                    onChange={(v) => setConfig({ ...config, alertFrequencyThreshold: v })}
+                  />
+                </div>
+              )}
+
+              {/* Tab 2: AI Grounding Sources/RAG Sync */}
+              {settingsTab === 'grounding' && (
+                <div className="space-y-6 text-left">
+                  <p className="text-xs text-zinc-550 leading-relaxed font-semibold">
+                    Manage the document coordinates grounding the diagnostic Copilot. These references are securely synchronized to Firestore and fed directly into the model context.
+                  </p>
+
+                  {/* Sync status messages */}
+                  {syncStatusMsg && (
+                    <div className={`p-3.5 rounded-xl text-xs font-bold leading-normal border flex items-start gap-2 ${
+                      syncStatusMsg.type === 'success' 
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-250' 
+                        : 'bg-rose-50 text-rose-800 border-rose-250'
+                    }`}>
+                      <span className="shrink-0">{syncStatusMsg.type === 'success' ? '✅' : '⚠️'}</span>
+                      <span>{syncStatusMsg.text}</span>
+                    </div>
+                  )}
+
+                  {/* Document 1 & 2: Google Workspace */}
+                  <div className="border border-zinc-200/80 rounded-2xl p-4.5 space-y-4 bg-zinc-50/20">
+                    <div className="flex items-center gap-2 mb-1">
+                      <div className="bg-blue-500/10 text-blue-600 p-1 rounded-lg">
+                        <BookOpen size={14} />
+                      </div>
+                      <span className="text-xs font-black uppercase text-zinc-800 tracking-wider">Google Workspace (Drive Sync)</span>
+                    </div>
+
+                    <div className="space-y-3">
+                      <div>
+                        <label className="block text-[9px] font-black text-zinc-400 uppercase tracking-widest mb-1">Google OAuth Access Token</label>
+                        <input
+                          type="password"
+                          value={googleAccessToken}
+                          onChange={(e) => setGoogleAccessToken(e.target.value)}
+                          placeholder="Paste active google oauth token here..."
+                          className="w-full text-xs font-medium border border-zinc-200 rounded-lg p-2 bg-white outline-none focus:border-zinc-400 placeholder:text-zinc-400 transition-colors"
+                        />
+                      </div>
+
+                      {/* Doc 1 */}
+                      <div className="border border-zinc-150 p-3 rounded-xl bg-white space-y-2">
+                        <div className="flex justify-between items-center text-[10px] font-bold text-zinc-700">
+                          <span className="flex items-center gap-1">
+                            <FileText size={12} className="text-blue-500" />
+                            Support Manual (Device Physics & Mechanics)
+                          </span>
+                          <span className="bg-zinc-100 text-zinc-600 px-1.5 py-0.5 rounded text-[9px] font-bold">Category: General</span>
+                        </div>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={gdocId1}
+                            onChange={(e) => setGdocId1(e.target.value)}
+                            className="bg-zinc-50 border border-zinc-200 rounded-lg p-2 text-xs font-semibold focus:bg-white focus:outline-none w-full font-mono shrink"
+                          />
+                          <button
+                            onClick={() => handleSyncGDoc(gdocId1, 1)}
+                            disabled={isSyncingGDoc1}
+                            className="bg-zinc-900 border-none text-white text-[10px] font-black uppercase px-3 py-2 rounded-lg hover:bg-zinc-800 transition-all cursor-pointer flex items-center justify-center gap-1 shrink-0"
+                          >
+                            {isSyncingGDoc1 ? <Loader2 size={12} className="animate-spin" /> : 'Sync Doc'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Doc 2 */}
+                      <div className="border border-zinc-150 p-3 rounded-xl bg-white space-y-2">
+                        <div className="flex justify-between items-center text-[10px] font-bold text-zinc-700">
+                          <span className="flex items-center gap-1">
+                            <FileText size={12} className="text-blue-500" />
+                            Support Runbook (Network Ops & Log Sync)
+                          </span>
+                          <span className="bg-zinc-100 text-zinc-600 px-1.5 py-0.5 rounded text-[9px] font-bold">Category: General</span>
+                        </div>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={gdocId2}
+                            onChange={(e) => setGdocId2(e.target.value)}
+                            className="bg-zinc-50 border border-zinc-200 rounded-lg p-2 text-xs font-semibold focus:bg-white focus:outline-none w-full font-mono shrink"
+                          />
+                          <button
+                            onClick={() => handleSyncGDoc(gdocId2, 2)}
+                            disabled={isSyncingGDoc2}
+                            className="bg-zinc-900 border-[0] text-white text-[10px] font-black uppercase px-3 py-2 rounded-lg hover:bg-zinc-800 transition-all cursor-pointer flex items-center justify-center gap-1 shrink-0"
+                          >
+                            {isSyncingGDoc2 ? <Loader2 size={12} className="animate-spin" /> : 'Sync Doc'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Document 3: Confluence Space */}
+                  <div className="border border-zinc-200/80 rounded-2xl p-4.5 bg-zinc-50/20 space-y-3.5">
+                    <div className="flex items-center gap-2 mb-1">
+                      <div className="bg-orange-500/10 text-orange-600 p-1 rounded-lg">
+                        <Database size={14} />
+                      </div>
+                      <span className="text-xs font-black uppercase text-zinc-800 tracking-wider">Atlassian Confluence Wiki</span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[8px] font-black text-zinc-400 uppercase tracking-widest mb-1">Confluence Cloud Domain</label>
+                        <input
+                          type="text"
+                          value={confluenceDomain}
+                          onChange={(e) => setConfluenceDomain(e.target.value)}
+                          className="w-full text-xs font-semibold border border-zinc-200 rounded-lg p-2 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[8px] font-black text-zinc-400 uppercase tracking-widest mb-1">Confluence Page/Folder ID</label>
+                        <input
+                          type="text"
+                          value={confluencePageId}
+                          onChange={(e) => setConfluencePageId(e.target.value)}
+                          className="w-full text-xs font-mono font-semibold border border-zinc-200 rounded-lg p-2 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[8px] font-black text-zinc-400 uppercase tracking-widest mb-1">Atlassian Email</label>
+                        <input
+                          type="email"
+                          value={confluenceEmail}
+                          onChange={(e) => setConfluenceEmail(e.target.value)}
+                          placeholder="engineer@company.com"
+                          className="w-full text-xs font-semibold border border-zinc-200 rounded-lg p-2 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[8px] font-black text-zinc-400 uppercase tracking-widest mb-1">Atlassian API Token</label>
+                        <input
+                          type="password"
+                          value={confluenceApiToken}
+                          onChange={(e) => setConfluenceApiToken(e.target.value)}
+                          placeholder="API Token..."
+                          className="w-full text-xs font-semibold border border-zinc-200 rounded-lg p-2 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="pt-2 flex gap-2">
+                      <button
+                        onClick={handleSyncConfluencePage}
+                        disabled={isSyncingConfPage}
+                        className="bg-zinc-900 border-none text-white text-[10px] font-black uppercase flex-1 py-2.5 rounded-xl hover:bg-zinc-800 transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                      >
+                        {isSyncingConfPage ? <Loader2 size={12} className="animate-spin" /> : <FileText size={12} />}
+                        Sync Single Page
+                      </button>
+                      <button
+                        onClick={handleSyncConfluenceFolder}
+                        disabled={isSyncingConfFolder}
+                        className="bg-zinc-900 border-none text-white text-[10px] font-black uppercase flex-1 py-2.5 rounded-xl hover:bg-zinc-800 transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                      >
+                        {isSyncingConfFolder ? <Loader2 size={12} className="animate-spin" /> : <Folder size={12} />}
+                        Sync Wiki Folder
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <button 
+                onClick={() => {
+                  setIsConfigOpen(false);
+                }}
+                className="w-full mt-6 bg-zinc-910 hover:bg-zinc-900 text-white py-3.5 rounded-2xl font-bold transition-all cursor-pointer border-none shadow-sm test-[13px]"
+              >
+                Close Settings
+              </button>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function StatCard({ label, value, icon, variant = 'default', tooltip }: { label: string, value: number, icon: React.ReactNode, variant?: 'default' | 'success' | 'error' | 'warning' | 'info' | 'purple' | 'yellow' | 'orange' | 'sky' | 'red' | 'zinc' | 'indigo', tooltip?: string }) {
+  const colors = {
+    default: "text-zinc-500 bg-zinc-100",
+    success: "text-emerald-500 bg-emerald-500/10",
+    error: "text-rose-500 bg-rose-500/10",
+    warning: "text-amber-500 bg-amber-500/10",
+    info: "text-blue-500 bg-blue-500/10",
+    purple: "text-purple-500 bg-purple-500/10",
+    yellow: "text-yellow-500 bg-yellow-500/10",
+    orange: "text-orange-500 bg-orange-500/10",
+    sky: "text-sky-500 bg-sky-500/10",
+    red: "text-red-500 bg-red-500/10",
+    zinc: "text-zinc-500 bg-zinc-500/10",
+    indigo: "text-indigo-500 bg-indigo-500/10",
+  };
+
+  return (
+    <Card className="p-4 flex flex-col justify-between h-32 relative group/card hover:z-20 transition-all">
+      <div className="flex justify-between items-start">
+        <div className={cn("w-10 h-10 rounded-xl flex items-center justify-center", colors[variant])}>
+          {icon}
+        </div>
+        {tooltip && <InfoIcon text={tooltip} />}
+      </div>
+      <div>
+        <div className="text-2xl font-bold tracking-tight">{value}</div>
+        <div className="text-xs font-medium text-zinc-500 uppercase tracking-wider">{label}</div>
+      </div>
+    </Card>
+  );
+}
+
+function ConfigField({ label, description, value, unit, onChange }: { label: string, description: string, value: number, unit: string, onChange: (v: number) => void }) {
+  return (
+    <div className="space-y-2">
+      <div className="flex justify-between items-end">
+        <div>
+          <label className="text-sm font-bold">{label}</label>
+          <p className="text-xs text-zinc-500">{description}</p>
+        </div>
+        <div className="text-xs font-mono font-bold text-emerald-500">{value} {unit}</div>
+      </div>
+      <input 
+        type="range" 
+        min="1" 
+        max={unit === 'seconds' ? 300 : 120} 
+        value={value}
+        onChange={(e) => onChange(parseInt(e.target.value))}
+        className="w-full h-1.5 bg-zinc-200 rounded-lg appearance-none cursor-pointer accent-emerald-500"
+      />
+    </div>
+  );
+}

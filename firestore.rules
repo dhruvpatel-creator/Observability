@@ -1,0 +1,26 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Standard rule for usage logs
+    match /usageLogs/{logId} {
+      allow create: if request.auth != null;
+      allow read: if request.auth != null && resource.data.userId == request.auth.uid;
+    }
+
+    // Rule for Knowledge Base articles / RAG ground-truth
+    match /knowledgeBase/{docId} {
+      allow read, write: if true;
+    }
+
+    // Rule for test connection documents
+    match /test/{docId} {
+      allow read, write: if true;
+    }
+
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
