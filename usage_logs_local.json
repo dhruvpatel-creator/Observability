@@ -1,0 +1,42 @@
+[
+  {
+    "id": "log-1784722609539-8817",
+    "userId": "IGY7Rm3kYiMHqZTQwk2sCc0cxTz2",
+    "email": "dhruvpatel@dozee.io",
+    "activityType": "PAGE_VIEW",
+    "details": "User landed on dashboard",
+    "timestamp": "2026-07-22T12:16:49.539Z"
+  },
+  {
+    "id": "log-1784722609550-8040",
+    "userId": "IGY7Rm3kYiMHqZTQwk2sCc0cxTz2",
+    "email": "dhruvpatel@dozee.io",
+    "activityType": "PAGE_VIEW",
+    "details": "User switched to dashboard",
+    "timestamp": "2026-07-22T12:16:49.550Z"
+  },
+  {
+    "id": "log-1784722629260-4615",
+    "userId": "IGY7Rm3kYiMHqZTQwk2sCc0cxTz2",
+    "email": "dhruvpatel@dozee.io",
+    "activityType": "PAGE_VIEW",
+    "details": "User landed on dashboard",
+    "timestamp": "2026-07-22T12:17:09.260Z"
+  },
+  {
+    "id": "log-1784722629265-2330",
+    "userId": "IGY7Rm3kYiMHqZTQwk2sCc0cxTz2",
+    "email": "dhruvpatel@dozee.io",
+    "activityType": "PAGE_VIEW",
+    "details": "User switched to dashboard",
+    "timestamp": "2026-07-22T12:17:09.265Z"
+  },
+  {
+    "id": "log-1784722639742-2170",
+    "userId": "IGY7Rm3kYiMHqZTQwk2sCc0cxTz2",
+    "email": "dhruvpatel@dozee.io",
+    "activityType": "PAGE_VIEW",
+    "details": "User switched to dashboard",
+    "timestamp": "2026-07-22T12:17:19.742Z"
+  }
+]

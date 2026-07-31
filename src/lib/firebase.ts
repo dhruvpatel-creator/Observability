@@ -1,14 +1,16 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
-import { getFirestore, collection, addDoc, serverTimestamp, query, where, getDocs, orderBy, limit, doc, getDocFromServer } from 'firebase/firestore';
+import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app, (firebaseConfig as any).firestoreDatabaseId);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.addScope('https://www.googleapis.com/auth/spreadsheets');
 googleProvider.addScope('https://www.googleapis.com/auth/spreadsheets.readonly');
 googleProvider.addScope('https://www.googleapis.com/auth/drive.readonly');
+googleProvider.addScope('https://www.googleapis.com/auth/drive.file');
 googleProvider.addScope('https://www.googleapis.com/auth/documents.readonly');
 googleProvider.setCustomParameters({
   prompt: 'select_account'
@@ -54,28 +56,26 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 export async function logActivity(activityType: 'LOGIN' | 'PAGE_VIEW' | 'ANALYSIS_RUN', details?: string) {
   if (!auth.currentUser) return;
   
-  const path = 'usageLogs';
   try {
-    await addDoc(collection(db, path), {
-      userId: auth.currentUser.uid,
-      email: auth.currentUser.email,
-      activityType,
-      details: details || '',
-      timestamp: serverTimestamp()
+    const response = await fetch('/api/log-activity', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        activityType,
+        details: details || '',
+        userId: auth.currentUser.uid,
+        email: auth.currentUser.email
+      })
     });
-    console.log(`Activity logged: ${activityType}`);
-  } catch (error) {
-    console.warn('Failed to log activity:', error);
+    if (response.ok) {
+      console.log(`Activity successfully logged via server proxy: ${activityType}`);
+    } else {
+      console.warn(`Failed to log activity via server proxy: status ${response.status}`);
+    }
+  } catch (apiErr) {
+    console.error('Failed to log activity via server proxy:', apiErr);
   }
 }
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if(error instanceof Error && error.message.includes('the client is offline')) {
-      console.error("Please check your Firebase configuration.");
-    }
-  }
-}
-testConnection();

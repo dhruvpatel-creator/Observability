@@ -63,6 +63,187 @@
         }
       },
       "required": ["id", "category", "title", "content", "updatedAt", "createdBy"]
+    },
+    "FSRThresholdLog": {
+      "title": "FSR Threshold Log",
+      "description": "Audit trail log of FSR property/threshold adjustments for a device",
+      "type": "object",
+      "properties": {
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of when the adjustment occurred"
+        },
+        "userEmail": {
+          "type": "string",
+          "description": "The email of the technician or user who made the change"
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "The recorderId or device ID of the adjusted device"
+        },
+        "FsrBaseline": {
+          "type": "integer",
+          "description": "FSR Baseline value"
+        },
+        "FsrThreshold": {
+          "type": "integer",
+          "description": "FSR Threshold value"
+        },
+        "OccupancyFsrBaseline": {
+          "type": "integer",
+          "description": "Occupancy FSR Baseline value"
+        },
+        "OccupancyFsrDelta": {
+          "type": "integer",
+          "description": "Occupancy FSR Delta value"
+        }
+      },
+      "required": ["timestamp", "userEmail", "deviceId", "FsrBaseline", "FsrThreshold", "OccupancyFsrBaseline", "OccupancyFsrDelta"]
+    },
+    "EmailTrigger": {
+      "title": "Email Trigger",
+      "description": "Rules defining when emails are sent automatically",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "triggerType": { "type": "string", "enum": ["DEVICE_STATUS_CHANGE", "CRITICAL_ALERT", "LOW_FSR"] },
+        "statusCondition": { "type": "string" },
+        "emails": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "createdBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "triggerType", "emails", "isActive", "createdBy", "updatedAt"]
+    },
+    "EmailLog": {
+      "title": "Email Log",
+      "description": "A log of sent emails and their status",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "triggerId": { "type": "string" },
+        "triggerName": { "type": "string" },
+        "recipient": { "type": "string" },
+        "subject": { "type": "string" },
+        "body": { "type": "string" },
+        "status": { "type": "string", "enum": ["SUCCESS", "FAILED"] },
+        "error": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "triggerId", "recipient", "subject", "body", "status", "timestamp"]
+    },
+    "DARHistoricalScan": {
+      "title": "DAR Historical Scan",
+      "description": "Log of automated or manual background DAR scans across organizations",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The unique scan ID"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp when the scan was executed"
+        },
+        "windowMinutes": {
+          "type": "integer",
+          "description": "The lookback window in minutes"
+        },
+        "overallStats": {
+          "type": "object",
+          "description": "Overall stats for the scan"
+        },
+        "orgStats": {
+          "type": "array",
+          "description": "Stats broken down by organization"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "timestamp", "windowMinutes", "overallStats", "orgStats", "createdAt"]
+    },
+    "AlertAcknowledgment": {
+      "title": "Alert Acknowledgment",
+      "description": "Durable cache of alert acknowledgment statuses fetched from Dozee main DB",
+      "type": "object",
+      "properties": {
+        "unique_alert_id": { "type": "string" },
+        "organization_id": { "type": "string" },
+        "timestamp_cst": { "type": "string" },
+        "timestamp_epoch": { "type": "integer" },
+        "current_final_status": { "type": "string" },
+        "opened_at": { "type": "string" },
+        "action_at": { "type": "string" },
+        "updated_at_epoch": { "type": "integer" },
+        "alert_category": { "type": "string" },
+        "action_logged_by": { "type": "string" },
+        "action_logged_note": { "type": "string" },
+        "action_logged_tags": { "type": "string" },
+        "device_name": { "type": "string" }
+      },
+      "required": ["unique_alert_id", "organization_id", "timestamp_epoch", "current_final_status"]
+    },
+    "CachedIntervalsStore": {
+      "title": "Cached Intervals Store",
+      "description": "Metadata collection storing cache coverage intervals for organizations",
+      "type": "object",
+      "properties": {
+        "organization_id": { "type": "string" },
+        "intervals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "start_time": { "type": "integer" },
+              "end_time": { "type": "integer" }
+            },
+            "required": ["start_time", "end_time"]
+          }
+        },
+        "updatedAt": { "type": "integer" }
+      },
+      "required": ["organization_id", "intervals"]
+    },
+    "DARv2HourlyRecord": {
+      "title": "DAR v2 Hourly Record",
+      "description": "Hourly Device Activity Rate calculations and RCA categorization per device",
+      "type": "object",
+      "properties": {
+        "device_id": { "type": "string" },
+        "date": { "type": "string" },
+        "hour": { "type": "integer" },
+        "vital_count": { "type": "integer" },
+        "occupied_minutes": { "type": "number" },
+        "upload_minutes": { "type": "number" },
+        "online": { "type": "boolean" },
+        "paired": { "type": "boolean" },
+        "occupancy_baseline": { "type": "number" },
+        "rca": { "type": "string" },
+        "updated_at": { "type": "string" }
+      },
+      "required": ["device_id", "date", "hour", "vital_count", "occupied_minutes", "upload_minutes", "online", "paired"]
+    },
+    "FacilityDailyStatus": {
+      "title": "Facility Daily Status",
+      "description": "Daily status tracking DAR computation completeness and ACK data availability per facility",
+      "type": "object",
+      "properties": {
+        "facility_id": { "type": "string" },
+        "facility_name": { "type": "string" },
+        "date": { "type": "string" },
+        "dar_status": { "type": "string", "enum": ["COMPLETE", "PARTIAL", "MISSING"] },
+        "total_devices": { "type": "integer" },
+        "computed_devices": { "type": "integer" },
+        "ack_status": { "type": "string", "enum": ["COMPLETE", "MISSING"] },
+        "ack_count": { "type": "integer" },
+        "updated_at": { "type": "string" }
+      },
+      "required": ["facility_id", "facility_name", "date", "dar_status", "ack_status"]
     }
   },
   "firestore": {
@@ -73,6 +254,38 @@
     "knowledgeBase": {
       "schema": "KnowledgeItem",
       "description": "Collection of troubleshooting instructions and system specifications"
+    },
+    "fsr_threshold_logs": {
+      "schema": "FSRThresholdLog",
+      "description": "History and audit log of all FSR property updates"
+    },
+    "email_triggers": {
+      "schema": "EmailTrigger",
+      "description": "User defined email notifications triggers rules"
+    },
+    "email_logs": {
+      "schema": "EmailLog",
+      "description": "History of dispatched notification emails"
+    },
+    "dar_historical_scans": {
+      "schema": "DARHistoricalScan",
+      "description": "History of background and manual DAR analysis scan results"
+    },
+    "alert_acknowledgments": {
+      "schema": "AlertAcknowledgment",
+      "description": "Persistent cache of alert acknowledgment and action log records"
+    },
+    "cached_intervals_store": {
+      "schema": "CachedIntervalsStore",
+      "description": "Cache coverage intervals tracking fetched time-ranges"
+    },
+    "dar_v2_hourly": {
+      "schema": "DARv2HourlyRecord",
+      "description": "Hourly DAR records stored permanently in Firestore"
+    },
+    "facility_daily_status": {
+      "schema": "FacilityDailyStatus",
+      "description": "Daily facility completeness records for DAR and Ack"
     }
   }
 }

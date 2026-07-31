@@ -66,13 +66,59 @@ export default function Login() {
 
             <div className="pt-8 flex flex-col items-center gap-4">
               <div className="flex items-center gap-2">
-                <div className="w-10 h-10 bg-white rounded-lg flex items-center justify-center shadow-sm border border-zinc-100 overflow-hidden">
-                  <img 
-                    src="https://www.dozee.ai/wp-content/uploads/2021/04/dozee-logo.png" 
-                    alt="Logo" 
-                    className="w-6 h-6 object-contain"
-                    referrerPolicy="no-referrer"
-                  />
+                <div className="w-10 h-10 flex items-center justify-center overflow-hidden">
+                  <svg
+                    viewBox="0 0 100 100"
+                    className="w-10 h-10"
+                    fill="none"
+                    xmlns="http://www.w3.org/2000/svg"
+                  >
+                    {/* Speech bubble/teardrop pointing bottom right */}
+                    <path
+                      d="M 50,4 C 24.6,4 4,24.6 4,50 C 4,75.4 24.6,96 50,96 C 60.1,96 70.3,92.5 78.4,86.2 L 92.5,92.5 C 94.3,93.3 96.3,91.3 95.5,89.5 L 89.2,75.4 C 95.5,67.3 96,57.1 96,50 C 96,24.6 75.4,4 50,4 Z"
+                      fill="#1552b1"
+                    />
+                    {/* Magnifying glass handle */}
+                    <line
+                      x1="57"
+                      y1="57"
+                      x2="76"
+                      y2="76"
+                      stroke="white"
+                      strokeWidth="5"
+                      strokeLinecap="round"
+                    />
+                    {/* Magnifying glass outer head (ring) */}
+                    <circle
+                      cx="44"
+                      cy="44"
+                      r="18"
+                      stroke="white"
+                      strokeWidth="4"
+                    />
+                    {/* Inner eyeball ring */}
+                    <circle
+                      cx="44"
+                      cy="44"
+                      r="11"
+                      stroke="white"
+                      strokeWidth="2.5"
+                    />
+                    {/* Pupil */}
+                    <circle
+                      cx="44"
+                      cy="44"
+                      r="6"
+                      fill="white"
+                    />
+                    {/* Reflection dot */}
+                    <circle
+                      cx="46.5"
+                      cy="41.5"
+                      r="1.8"
+                      fill="#1552b1"
+                    />
+                  </svg>
                 </div>
                 <span className="text-[10px] font-bold uppercase tracking-widest text-zinc-400">Dozee Observability</span>
               </div>

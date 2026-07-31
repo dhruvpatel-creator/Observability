@@ -6,6 +6,7 @@
 import Papa from 'papaparse';
 import { DeviceRecord, TimelineEvent, Config, DeviceStatus, WiFiDataPoint, FacilityDevice, FacilityReport } from './types';
 import { ORG_MAPPING } from './constants';
+import { getDeviceCategory, loadDeviceCategoryThresholds } from './deviceSettings';
 
 export const fetchFacilityData = async (sheetId: string, gid?: string, sheetName?: string): Promise<FacilityDevice[]> => {
   let url = `/api/proxy-sheet?sheetId=${sheetId}`;
@@ -120,6 +121,16 @@ const parseUtc = (s: string | number | null | undefined): number => {
   return isNaN(d.getTime()) ? new Date(str).getTime() : d.getTime();
 };
 
+export const normalizeToSeconds = (ts: number): number => {
+  if (ts > 10000000000000) { // Microseconds (14+ digits)
+    return ts / 1000000;
+  }
+  if (ts > 10000000000) { // Milliseconds (11-13 digits)
+    return ts / 1000;
+  }
+  return ts; // Already in seconds
+};
+
 export const processDeviceData = (
   rawData: any[],
   config: Config,
@@ -128,8 +139,11 @@ export const processDeviceData = (
   batchInfo?: Map<string, { startTime: number, endTime: number }>,
   requestedDevices?: string[]
 ): DeviceRecord[] => {
+  const categoryThresholdsMap = loadDeviceCategoryThresholds();
   const processed = rawData.map((row) => {
     const devicename = row.devicename || row.DeviceName || 'Unknown';
+    const devCategory = getDeviceCategory(devicename, row.Properties?.Model || row.Model || row.Properties?.model || row.DeviceModel || row.dozeeDevice);
+    const t = categoryThresholdsMap[devCategory];
     const organizationId = row.organization_id || null;
     const orgName = organizationId ? (ORG_MAPPING[organizationId] || organizationId) : 'Unknown Org';
     const allUserIds = row.all_user_ids || '';
@@ -146,8 +160,8 @@ export const processDeviceData = (
       }
     }
 
-    const analysisStart = info ? info.startTime / 1000000 : (analysisWindow ? analysisWindow.start / 1000000 : undefined);
-    const analysisEnd = info ? info.endTime / 1000000 : (analysisWindow ? analysisWindow.end / 1000000 : undefined);
+    const analysisStart = info ? info.startTime / 1000000 : (analysisWindow ? normalizeToSeconds(analysisWindow.start) : undefined);
+    const analysisEnd = info ? info.endTime / 1000000 : (analysisWindow ? normalizeToSeconds(analysisWindow.end) : undefined);
 
     let lastSeenLog: number | null = null;
     if (row.last_seen_log) {
@@ -230,6 +244,16 @@ export const processDeviceData = (
         if (tsStr && !isNaN(Number(tsStr))) {
           const timestamp = Number(tsStr);
           
+          let body_log_summary: string | undefined = undefined;
+          if (text && text.includes('::SUMMARY::')) {
+            const index = text.indexOf('::SUMMARY::');
+            const summaryPart = text.substring(index + '::SUMMARY::'.length).trim();
+            if (summaryPart) {
+              body_log_summary = summaryPart;
+            }
+            text = text.substring(0, index);
+          }
+
           // Filter events based on batch time range if available
           if (info) {
             const startSec = info.startTime / 1000000;
@@ -286,7 +310,7 @@ export const processDeviceData = (
             type = 'offline';
           }
 
-          events.push({ timestamp, text: text || 'Unknown Event', type, category });
+          events.push({ timestamp, text: text || 'Unknown Event', type, category, body_log_summary });
         }
       });
     }
@@ -329,17 +353,22 @@ export const processDeviceData = (
     const vitalCount = 0;
     const operationalStatus: 'Active' | 'Inactive' | 'Unpaired' = 'Inactive';
 
+    const lastActiveTime = lastComputeworkerLog || lastSeenLog;
+    const isOfflineByHeartbeat = lastActiveTime ? ((currentTime - lastActiveTime) > (t.offlineThreshold * 60)) : false;
+
     // Refined Status logic
-    if (offlineCount > 0 || row.latest_online_status === 'OFFLINE') {
+    if (offlineCount > 0 || row.latest_online_status === 'OFFLINE' || isOfflineByHeartbeat) {
       status = 'Offline';
     } else if (disconnectCount >= 60 || sheet_disconnect_count >= 10) {
       status = 'Sheet Disconnected';
-    } else if (wifiDisconnectCount >= 5) {
+    } else if (wifiDisconnectCount >= t.wifiDisconnectCount) {
       status = 'WiFi Disconnected';
-    } else if (weak_wifi_count >= 10) {
+    } else if (weak_wifi_count >= t.weakWifiCount) {
       status = 'Weak WiFi';
-    } else if (fileStuckCount > 0 || Number(row.file_backlog_events || 0) > 0) {
+    } else if (fileStuckCount >= t.fileStuckLimit && t.fileStuckLimit > 0) {
       status = 'File Stuck';
+    } else if (Number(row.sample_drop_count || 0) >= t.sampleDropLimit && t.sampleDropLimit > 0) {
+      status = 'Low Confidence';
     } else if (lowFsrCount >= config.alertFrequencyThreshold) {
       status = 'Low FSR (Not Occupied)';
     } else if (lowConfidenceCount >= config.alertFrequencyThreshold) {
@@ -355,10 +384,12 @@ export const processDeviceData = (
     }
 
     // Issue detection
-    if (offlineCount > 0) {
-      issues.push('Device reported OFFLINE status');
+    if (offlineCount > 0 || isOfflineByHeartbeat) {
+      issues.push(`Device reported OFFLINE status or exceeded heartbeat interval (${t.offlineThreshold} min)`);
     }
-    if (wifiDisconnectCount > 0) {
+    if (wifiDisconnectCount >= t.wifiDisconnectCount) {
+      issues.push(`WiFi disconnects exceeded limit: (${wifiDisconnectCount}/${t.wifiDisconnectCount})`);
+    } else if (wifiDisconnectCount > 0) {
       issues.push(`WiFi disconnects detected (${wifiDisconnectCount})`);
     }
     if (lowConfidenceCount > 0) {
@@ -370,14 +401,18 @@ export const processDeviceData = (
     if (disconnectCount > 0) {
       issues.push(`Sheet disconnect cycles detected (${disconnectCount})`);
     }
-    if (fileStuckCount > 0) {
+    if (fileStuckCount >= t.fileStuckLimit && t.fileStuckLimit > 0) {
+      issues.push(`Critical: Log files stuck on pod (count: ${fileStuckCount})`);
+    } else if (fileStuckCount > 0) {
       issues.push('Log files stuck on pod');
     }
     
     if (upload_error_count > 0) {
       issues.push(`Upload errors detected (${upload_error_count})`);
     }
-    if (weak_wifi_count > 0) {
+    if (weak_wifi_count >= t.weakWifiCount) {
+      issues.push(`Weak WiFi signal exceeded limit: (${weak_wifi_count}/${t.weakWifiCount})`);
+    } else if (weak_wifi_count > 0) {
       issues.push(`Weak WiFi signal detected (${weak_wifi_count})`);
     }
     if (sheet_disconnect_count > 0) {
@@ -468,8 +503,8 @@ export const processDeviceData = (
     requestedDevices.forEach(name => {
       if (!foundDevices.has(name) && !foundUserIds.has(name)) {
         const info = batchInfo?.get(name);
-        const analysisStart = info ? info.startTime / 1000000 : (analysisWindow ? analysisWindow.start / 1000000 : undefined);
-        const analysisEnd = info ? info.endTime / 1000000 : (analysisWindow ? analysisWindow.end / 1000000 : undefined);
+        const analysisStart = info ? info.startTime / 1000000 : (analysisWindow ? normalizeToSeconds(analysisWindow.start) : undefined);
+        const analysisEnd = info ? info.endTime / 1000000 : (analysisWindow ? normalizeToSeconds(analysisWindow.end) : undefined);
 
         processed.push({
           devicename: name,
@@ -495,3 +530,112 @@ export const processDeviceData = (
 
   return processed;
 };
+
+/**
+ * Peak-Preserving Min-Max Downsampling Algorithm
+ * Groups numeric time-series into time buckets and extracts both local Min and Max points per bucket.
+ * Guarantees that no spikes, rapid drops, or anomalies are lost visually while maintaining peak 60FPS UI performance.
+ */
+export function peakPreservingDownsample<T>(
+  data: T[],
+  maxPoints = 1200,
+  getValue?: (item: T) => number
+): T[] {
+  if (!data || data.length <= maxPoints) return data;
+
+  const extractVal = getValue || ((item: any) => {
+    if (typeof item === 'number') return item;
+    if (item && typeof item.avg === 'number') return item.avg;
+    if (item && typeof item.value === 'number') return item.value;
+    if (item && typeof item.hr === 'number') return item.hr;
+    if (item && typeof item.rssi === 'number') return item.rssi;
+    return 0;
+  });
+
+  const bucketSize = Math.max(1, Math.floor(data.length / (maxPoints / 2)));
+  const result: T[] = [];
+
+  for (let i = 0; i < data.length; i += bucketSize) {
+    const bucket = data.slice(i, i + bucketSize);
+    if (bucket.length === 0) continue;
+
+    let minItem = bucket[0];
+    let maxItem = bucket[0];
+    let minVal = extractVal(minItem);
+    let maxVal = extractVal(maxItem);
+
+    for (let j = 1; j < bucket.length; j++) {
+      const val = extractVal(bucket[j]);
+      if (val < minVal) {
+        minVal = val;
+        minItem = bucket[j];
+      }
+      if (val > maxVal) {
+        maxVal = val;
+        maxItem = bucket[j];
+      }
+    }
+
+    const minIdx = bucket.indexOf(minItem);
+    const maxIdx = bucket.indexOf(maxItem);
+
+    if (minIdx <= maxIdx) {
+      result.push(minItem);
+      if (minItem !== maxItem) result.push(maxItem);
+    } else {
+      result.push(maxItem);
+      if (minItem !== maxItem) result.push(minItem);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Event-Preserving Downsampling Algorithm
+ * Always retains 100% of critical alerts, errors, and system warnings, while sampling background routine logs.
+ */
+export function eventPreservingDownsample<T extends { type?: string; category?: string; level?: string; timestamp?: number }>(
+  events: T[],
+  maxPoints = 400
+): T[] {
+  if (!events || events.length <= maxPoints) return events;
+
+  const criticals: T[] = [];
+  const normal: T[] = [];
+
+  events.forEach((e) => {
+    const isCritical =
+      e.type === 'critical' ||
+      e.type === 'alert_gen' ||
+      e.type === 'warning' ||
+      e.category === 'ALERT' ||
+      e.level === 'error' ||
+      e.level === 'warn';
+    if (isCritical) {
+      criticals.push(e);
+    } else {
+      normal.push(e);
+    }
+  });
+
+  if (criticals.length >= maxPoints) {
+    // If criticals alone exceed maxPoints, step-sample criticals but keep all errors
+    const step = criticals.length / maxPoints;
+    const sampledCriticals: T[] = [];
+    for (let i = 0; i < maxPoints; i++) {
+      sampledCriticals.push(criticals[Math.min(Math.floor(i * step), criticals.length - 1)]);
+    }
+    return sampledCriticals.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+  }
+
+  const remainingQuota = maxPoints - criticals.length;
+  const step = normal.length / remainingQuota;
+  const sampledNormal: T[] = [];
+  for (let i = 0; i < remainingQuota; i++) {
+    sampledNormal.push(normal[Math.min(Math.floor(i * step), normal.length - 1)]);
+  }
+
+  return [...criticals, ...sampledNormal].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+}
+

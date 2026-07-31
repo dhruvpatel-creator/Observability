@@ -581,7 +581,7 @@ export default function FacilityHealth({ onBack }: FacilityHealthProps) {
                 >
                   <div className="sticky top-0 z-10 bg-zinc-50/80 backdrop-blur-md px-8 py-4 border-b border-zinc-200 flex justify-between items-center">
                     <div>
-                      <h2 className="text-xl font-black text-zinc-900">Device Deep Dive</h2>
+                      <h2 className="text-xl font-black text-zinc-900">Device Details & Telemetry</h2>
                       <p className="text-xs font-bold text-zinc-400 uppercase tracking-widest">{selectedDeepDive.devicename}</p>
                     </div>
                     <button 
@@ -935,7 +935,7 @@ export default function FacilityHealth({ onBack }: FacilityHealthProps) {
               <div className="flex justify-between items-end">
                 <div>
                   <p className="text-xl font-bold text-emerald-600">{currentReport.orgName}</p>
-                  <p className="text-sm text-zinc-500">Generated on {new Date().toLocaleDateString()} at {new Date().toLocaleTimeString()}</p>
+                  <p className="text-sm text-zinc-500">Generated on {new Date().toLocaleDateString(undefined, { timeZone: 'UTC' })} (UTC) at {new Date().toLocaleTimeString(undefined, { timeZone: 'UTC' })} (UTC)</p>
                 </div>
                 <div className="text-right">
                   <p className="text-xs font-bold uppercase tracking-widest text-zinc-400">Field Operations Dashboard</p>
@@ -1093,7 +1093,7 @@ export default function FacilityHealth({ onBack }: FacilityHealthProps) {
                               className="text-xs font-bold text-emerald-600 hover:text-emerald-700 disabled:text-zinc-300 flex items-center gap-1"
                             >
                               <Activity size={14} />
-                              Deep Dive
+                              View Telemetry
                             </button>
                           </td>
                         </tr>

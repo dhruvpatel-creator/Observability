@@ -62,9 +62,16 @@ import Papa from 'papaparse';
 import { auth, logActivity } from '../lib/firebase';
 import { signOut } from 'firebase/auth';
 
-import { DeviceRecord, Config, DashboardStats, DeviceStatus, PairLog, UserRecord, DeepDiveData } from '../types';
+import { DeviceRecord, Config, DashboardStats, DeviceStatus, PairLog, UserRecord, TelemetryData } from '../types';
 import { parseRawData, processDeviceData } from '../utils';
 import DeviceDetail from './DeviceDetail';
+import { 
+  loadDeviceCategoryThresholds, 
+  saveDeviceCategoryThresholds, 
+  DeviceCategory, 
+  DeviceTypeThresholds,
+  getDeviceCategory
+} from '../deviceSettings';
 
 // --- UI Components ---
 
@@ -129,15 +136,22 @@ function downsampleDataList<T>(arr: T[], maxPoints = 40): T[] {
   return result;
 }
 
-const Sparkline = ({ data: rawData, properties, width = 160, height = 32 }: { data: any[], properties?: any, width?: number, height?: number }) => {
+const Sparkline = ({ data: rawData, properties, isLoading, width = 160, height = 32 }: { data: any[], properties?: any, isLoading?: boolean, width?: number, height?: number }) => {
+  if (isLoading || rawData === undefined) {
+    return (
+      <div className="w-full h-full bg-zinc-100 rounded animate-pulse relative overflow-hidden flex items-center justify-center">
+        <div className="absolute inset-0 bg-gradient-to-r from-transparent via-amber-200/20 to-transparent animate-shimmer" />
+      </div>
+    );
+  }
   const data = React.useMemo(() => downsampleDataList(rawData || [], 45), [rawData]);
   if (!data || data.length === 0) return <div className="flex items-center justify-center h-full text-[10px] text-zinc-400 italic">No FSR data</div>;
 
   const values = data.map(d => d.FsrValue);
   // Use properties to define Y scale if available, otherwise auto-scale
-  const baseline = properties?.FsrBaseline || 1024;
-  const threshold = properties?.FsrThreshold || 874;
-  const lowFsrY = threshold;
+  const baseline = properties?.FsrBaseline !== undefined ? properties.FsrBaseline : 1024;
+  const lowFsrLimit = properties ? (properties.FsrBaseline - properties.FsrThreshold) : 150;
+  const lowFsrY = lowFsrLimit;
   
   const validValues = values.filter(v => typeof v === 'number' && !isNaN(v));
   if (validValues.length === 0 && (isNaN(lowFsrY) || isNaN(baseline))) {
@@ -154,16 +168,32 @@ const Sparkline = ({ data: rawData, properties, width = 160, height = 32 }: { da
     return height - ((val - minVal) / range) * height;
   };
 
-  const getPoints = (isOccupiedOnly: boolean) => {
-    return data.map((d, i) => {
-      const val = isOccupiedOnly ? d.occupiedFsrValue : d.FsrValue;
-      if (val === null || val === undefined) return null;
-      return `${getX(i)},${getY(val)}`;
-    }).filter(Boolean).join(' ');
-  };
+  const fullPoints = data.map((d, i) => {
+    if (d.FsrValue === null || d.FsrValue === undefined) return null;
+    return `${getX(i)},${getY(d.FsrValue)}`;
+  }).filter(Boolean).join(' ');
 
-  const fullPoints = getPoints(false);
-  const occupiedPoints = getPoints(true);
+  // Get continuous segments of occupied/active FSR values to avoid connecting dots over low FSR gaps
+  const getOccupiedSegments = () => {
+    const segments: string[] = [];
+    let currentSegment: string[] = [];
+
+    data.forEach((d, i) => {
+      const val = d.occupiedFsrValue;
+      if (val !== null && val !== undefined) {
+        currentSegment.push(`${getX(i)},${getY(val)}`);
+      } else {
+        if (currentSegment.length > 0) {
+          segments.push(currentSegment.join(' '));
+          currentSegment = [];
+        }
+      }
+    });
+    if (currentSegment.length > 0) {
+      segments.push(currentSegment.join(' '));
+    }
+    return segments;
+  };
 
   return (
     <svg width={width} height={height} className="overflow-visible" preserveAspectRatio="none">
@@ -180,20 +210,23 @@ const Sparkline = ({ data: rawData, properties, width = 160, height = 32 }: { da
       {/* Background line (grayed out) */}
       <polyline
         fill="none"
-        stroke="#a1a1aa"
-        strokeWidth="1.5"
+        stroke="#e4e4e7"
+        strokeWidth="1"
         strokeLinejoin="round"
         points={fullPoints}
       />
-      {/* Foreground line (occupied) */}
-      <polyline
-        fill="none"
-        stroke="#10b981"
-        strokeWidth="1.5"
-        strokeLinejoin="round"
-        strokeLinecap="round"
-        points={occupiedPoints}
-      />
+      {/* Foreground line (occupied) as continuous segments */}
+      {getOccupiedSegments().map((segPoints, idx) => (
+        <polyline
+          key={idx}
+          fill="none"
+          stroke="#10b981"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          points={segPoints}
+        />
+      ))}
     </svg>
   );
 };
@@ -230,7 +263,45 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
   const [activeFilter, setActiveFilter] = useState<'All' | 'Active' | 'Inactive'>('All');
   const [selectedDevice, setSelectedDevice] = useState<DeviceRecord | null>(null);
   const [isConfigOpen, setIsConfigOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'thresholds' | 'grounding'>('thresholds');
+  const [settingsTab, setSettingsTab] = useState<'thresholds' | 'deviceThresholds' | 'grounding'>('thresholds');
+  const [deviceThresholds, setDeviceThresholds] = useState<Record<DeviceCategory, DeviceTypeThresholds>>(() => loadDeviceCategoryThresholds());
+  const [selectedCat, setSelectedCat] = useState<DeviceCategory>('VS');
+  const [rawHits, setRawHits] = useState<any[]>([]);
+
+  const updateDeviceCategoryThresholdField = (cat: DeviceCategory, field: keyof DeviceTypeThresholds, value: number) => {
+    const updated = {
+      ...deviceThresholds,
+      [cat]: {
+        ...deviceThresholds[cat],
+        [field]: value
+      }
+    };
+    setDeviceThresholds(updated);
+    saveDeviceCategoryThresholds(updated);
+  };
+
+  useEffect(() => {
+    if (rawHits.length > 0) {
+      const startTimestamp = new Date(startDateTime + 'Z').getTime();
+      const endTimestamp = new Date(endDateTime + 'Z').getTime();
+      const deviceNames = sourceTab === 'device' && csvBatch.length === 0
+        ? deviceInput.split(/[,\s\n]+/).map(s => s.trim()).filter(Boolean)
+        : [];
+      const requestedDevices = sourceTab === 'csv'
+        ? csvBatch.map(b => b.deviceName || b.userId || '')
+        : sourceTab === 'device' ? deviceNames : undefined;
+
+      const processed = processDeviceData(
+        rawHits, 
+        config, 
+        Date.now() / 1000,
+        { start: startTimestamp, end: endTimestamp },
+        undefined,
+        requestedDevices
+      );
+      setData(processed);
+    }
+  }, [deviceThresholds]);
   const [gdocId1, setGdocId1] = useState('1IPJNLyqx-5DRZgMixsKRtiIpmGRlMpUAM2whb1cH4rA');
   const [gdocId2, setGdocId2] = useState('1rFFzeni2hZfI-36EeYXWcj2I2Mhqw7-nQC5FS0ALrF4');
   const [confluencePageId, setConfluencePageId] = useState('936116258');
@@ -377,11 +448,18 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
     
     setIsFetchingFsr(true);
     try {
-      // Fetch both FSR analysis and FSR properties in parallel!
+      // Fetch both FSR analysis and FSR properties safely in parallel!
       const fsrPromise = fetch(`/api/fsr-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`)
         .then(async res => {
-          if (res.ok) return res.json();
-          throw new Error("FSR analysis failed");
+          if (res.ok) {
+            const data = await res.json();
+            return Array.isArray(data) ? data : [];
+          }
+          return [];
+        })
+        .catch(e => {
+          console.error("Error fetching FSR analysis:", e);
+          return [];
         });
 
       const propPromise = fetch(`/api/fsr-properties?deviceId=${device.recorderId}`)
@@ -396,11 +474,14 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
 
       const [rawData, fsrProp] = await Promise.all([fsrPromise, propPromise]);
       let fsrData: any[] = [];
-      const lowerThreshold = fsrProp ? fsrProp.FsrThreshold : null;
+      const lowerThreshold = (fsrProp && fsrProp.FsrBaseline !== undefined && fsrProp.FsrThreshold !== undefined)
+        ? (fsrProp.FsrBaseline - fsrProp.FsrThreshold)
+        : 150;
 
-      fsrData = (rawData || []).map((d: any) => {
+      const safeRawData = Array.isArray(rawData) ? rawData : [];
+      fsrData = safeRawData.map((d: any) => {
         const val = d.fsr;
-        const isLow = lowerThreshold !== null && val < lowerThreshold;
+        const isLow = val < lowerThreshold;
         return {
           ...d,
           FsrValue: val,
@@ -428,35 +509,44 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
     if (!device.fsrData) {
       fetchFsrData(device);
     }
-    if (!device.deepDive || device.deepDive.isLoading) {
-      fetchDeepDive(device);
+    if ((!device.telemetry && !device.deepDive) || device.telemetry?.isLoading || device.deepDive?.isLoading) {
+      fetchDeviceTelemetry(device);
     }
   };
 
-  const fetchDeepDive = async (device: DeviceRecord) => {
+  const fetchDeviceTelemetry = async (device: DeviceRecord) => {
     if (!device.recorderId || !device.analysisStart || !device.analysisEnd) return;
 
-    // Initialize deep dive state if not present
+    // Initialize telemetry state if not present
     setData(prev => prev.map(d => 
       d.devicename === device.devicename 
-        ? { ...d, deepDive: { lastPairLog: null, userRecords: [], isLoading: true, error: null } } 
+        ? { ...d, telemetry: { lastPairLog: null, userRecords: [], isLoading: true, error: null }, deepDive: { lastPairLog: null, userRecords: [], isLoading: true, error: null } } 
         : d
     ));
     if (selectedDevice?.devicename === device.devicename) {
-      setSelectedDevice(prev => prev ? { ...prev, deepDive: { lastPairLog: null, userRecords: [], isLoading: true, error: null } } : null);
+      setSelectedDevice(prev => prev ? { ...prev, telemetry: { lastPairLog: null, userRecords: [], isLoading: true, error: null }, deepDive: { lastPairLog: null, userRecords: [], isLoading: true, error: null } } : null);
     }
 
     try {
-      // 1. Fetch both Pair Logs and OpenObserve Vitals in parallel!
-      const pairLogsPromise = fetch(`/api/pair-logs?recorderId=${device.recorderId}`)
+      // 1. Fetch both Pair Logs and OpenObserve Vitals in parallel safely!
+      const recIdOrName = device.recorderId || device.devicename;
+      const pairLogsPromise = fetch(`/api/pair-logs?recorderId=${encodeURIComponent(recIdOrName)}&deviceName=${encodeURIComponent(device.devicename)}`)
         .then(async res => {
-          if (!res.ok) throw new Error("Failed to fetch pairing logs");
-          return res.json() as Promise<PairLog[]>;
+          if (!res.ok) return [];
+          const data = await res.json();
+          return Array.isArray(data) ? data : [];
+        })
+        .catch(e => {
+          console.error("Error fetching pair logs:", e);
+          return [];
         });
 
       const vitalsPromise = fetch(`/api/vitals-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`)
         .then(async res => {
-          if (res.ok) return res.json();
+          if (res.ok) {
+            const data = await res.json();
+            return Array.isArray(data) ? data : [];
+          }
           return [];
         })
         .catch(e => {
@@ -466,16 +556,19 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
 
       const [pairLogs, rawVitals] = await Promise.all([pairLogsPromise, vitalsPromise]);
 
+      const safePairLogs = Array.isArray(pairLogs) ? pairLogs : [];
+      const safeRawVitals = Array.isArray(rawVitals) ? rawVitals : [];
+
       // Find the state at the end of the analysis duration
       const analysisEndTime = device.analysisEnd; // epoch in seconds
-      const logsBeforeEnd = pairLogs.filter(l => new Date(l.CreatedAt).getTime() / 1000 <= analysisEndTime);
-      const stateAtEnd = logsBeforeEnd.length > 0 ? logsBeforeEnd[0] : (pairLogs.length > 0 ? pairLogs[pairLogs.length - 1] : null);
+      const logsBeforeEnd = safePairLogs.filter(l => new Date(l.CreatedAt).getTime() / 1000 <= analysisEndTime);
+      const stateAtEnd = logsBeforeEnd.length > 0 ? logsBeforeEnd[0] : (safePairLogs.length > 0 ? safePairLogs[safePairLogs.length - 1] : null);
       
-      const lastLog = pairLogs.length > 0 ? pairLogs[0] : null; 
+      const lastLog = safePairLogs.length > 0 ? safePairLogs[0] : null; 
       let userRecords: UserRecord[] = [];
 
-      if (rawVitals && rawVitals.length > 0) {
-        userRecords = rawVitals.map((v: any) => ({
+      if (safeRawVitals.length > 0) {
+        userRecords = safeRawVitals.map((v: any) => ({
           Timestamp: v.time,
           HeartRate: v.HR === -1 ? null : v.HR,
           HeartRateConfidence: v.HRConf === -1 ? null : v.HRConf,
@@ -498,8 +591,9 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
           );
           
           if (recordsResponse.ok) {
-            const legacyRecords = await recordsResponse.json() || [];
-            userRecords = legacyRecords.map((r: any) => ({
+            const legacyRecords = await recordsResponse.json();
+            const safeLegacy = Array.isArray(legacyRecords) ? legacyRecords : [];
+            userRecords = safeLegacy.map((r: any) => ({
               ...r
             }));
           }
@@ -508,9 +602,9 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
         }
       }
 
-      const deepDive: DeepDiveData = {
+      const telemetry: TelemetryData = {
         lastPairLog: lastLog,
-        pairLogs: pairLogs,
+        pairLogs: safePairLogs,
         userRecords: (userRecords || []).filter(r => 
           r.HeartRate !== null || 
           r.BreathRate !== null || 
@@ -525,31 +619,33 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
       const operationalStatus: 'Active' | 'Inactive' | 'Unpaired' = 
         (!stateAtEnd || stateAtEnd.Action === 'UNPAIRED') 
           ? 'Unpaired' 
-          : (deepDive.userRecords.length > 0 ? 'Active' : 'Inactive');
+          : (telemetry.userRecords.length > 0 ? 'Active' : 'Inactive');
 
       setData(prev => prev.map(d => d.devicename === device.devicename ? { 
         ...d, 
-        deepDive,
+        telemetry,
+        deepDive: telemetry,
         operationalStatus,
-        vitalCount: deepDive.userRecords.length
+        vitalCount: telemetry.userRecords.length
       } : d));
       if (selectedDevice?.devicename === device.devicename) {
         setSelectedDevice(prev => prev ? { 
           ...prev, 
-          deepDive,
+          telemetry,
+          deepDive: telemetry,
           operationalStatus,
-          vitalCount: deepDive.userRecords.length
+          vitalCount: telemetry.userRecords.length
         } : null);
       }
     } catch (err: any) {
-      const errorMsg = err.message || "Deep dive failed";
+      const errorMsg = err.message || "Telemetry fetch failed";
       setData(prev => prev.map(d => 
         d.devicename === device.devicename 
-          ? { ...d, deepDive: { ...(d.deepDive || { lastPairLog: null, userRecords: [], isLoading: false, error: null }), isLoading: false, error: errorMsg } } 
+          ? { ...d, telemetry: { ...(d.telemetry || { lastPairLog: null, userRecords: [], isLoading: false, error: null }), isLoading: false, error: errorMsg }, deepDive: { ...(d.deepDive || { lastPairLog: null, userRecords: [], isLoading: false, error: null }), isLoading: false, error: errorMsg } } 
           : d
       ));
       if (selectedDevice?.devicename === device.devicename) {
-        setSelectedDevice(prev => prev ? { ...prev, deepDive: { ...(prev.deepDive || { lastPairLog: null, userRecords: [], isLoading: false, error: null }), isLoading: false, error: errorMsg } } : null);
+        setSelectedDevice(prev => prev ? { ...prev, telemetry: { ...(prev.telemetry || { lastPairLog: null, userRecords: [], isLoading: false, error: null }), isLoading: false, error: errorMsg }, deepDive: { ...(prev.deepDive || { lastPairLog: null, userRecords: [], isLoading: false, error: null }), isLoading: false, error: errorMsg } } : null);
       }
     }
   };
@@ -664,12 +760,14 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
       });
   }, [data, searchTerm, statusFilter]);
 
-  const handleFetchData = async () => {
+  const handleFetchData = async (overrideDeviceNames?: string[]) => {
     const activeMode = sourceTab === 'user' ? 'user-id' : 'specific';
     
-    const deviceNames = sourceTab === 'device' && csvBatch.length === 0
-      ? deviceInput.split(/[,\s\n]+/).map(s => s.trim()).filter(Boolean)
-      : [];
+    const deviceNames = overrideDeviceNames 
+      ? overrideDeviceNames
+      : (sourceTab === 'device' && csvBatch.length === 0
+          ? deviceInput.split(/[,\s\n]+/).map(s => s.trim()).filter(Boolean)
+          : []);
 
     const userIds = sourceTab === 'user'
       ? userInput.split(/[,\s\n]+/).map(s => s.trim()).filter(Boolean)
@@ -677,346 +775,392 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
 
     if (sourceTab === 'device' && deviceNames.length === 0 && csvBatch.length === 0) return;
     if (sourceTab === 'user' && userIds.length === 0) return;
-    
-    setIsLoading(true);
-    try {
-      // Log the activity
-      logActivity('ANALYSIS_RUN', `Mode: ${activeMode}, Start: ${startDateTime}, End: ${endDateTime}`);
 
-      // ... same health check logic ...
-      let healthOk = false;
-      for (let i = 0; i < 3; i++) {
-        try {
-          const healthCheck = await fetch('/api/health');
-          if (healthCheck.ok) {
-            const healthType = healthCheck.headers.get("content-type");
-            if (healthType && healthType.includes("application/json")) {
-              healthOk = true;
-              break;
-            }
-          }
-        } catch (e) {
-          console.warn("Health check attempt failed", e);
-        }
-        await new Promise(r => setTimeout(r, 1000));
-      }
+    logActivity('ANALYSIS_RUN', `Mode: ${activeMode}, Start: ${startDateTime}, End: ${endDateTime}`);
 
-      if (!healthOk) {
-        throw new Error("Backend server is not responding. Please wait a moment.");
-      }
+    const startTimestampMs = new Date(startDateTime + 'Z').getTime();
+    const endTimestampMs = new Date(endDateTime + 'Z').getTime();
+    const startTimestampSec = Math.floor(startTimestampMs / 1000);
+    const endTimestampSec = Math.floor(endTimestampMs / 1000);
 
-      const startTimestamp = new Date(startDateTime + 'Z').getTime();
-      const endTimestamp = new Date(endDateTime + 'Z').getTime();
+    const requestedDevices = sourceTab === 'csv'
+      ? csvBatch.map(b => b.deviceName || b.userId || '').filter(Boolean)
+      : sourceTab === 'device' ? deviceNames : userIds;
 
-      const baseBody: any = {
-        mode: activeMode,
-        startTime: startTimestamp * 1000,
-        endTime: endTimestamp * 1000
-      };
+    // 1. INSTANT SKELETON INITIALIZATION
+    const initialSkeleton: DeviceRecord[] = requestedDevices.map(name => ({
+      devicename: name,
+      organizationId: null,
+      status: 'Syncing...' as DeviceStatus,
+      operationalStatus: 'Inactive' as const,
+      lastUploadTime: null,
+      lastSeenLog: null,
+      lastComputeworkerLog: null,
+      events: [],
+      issues: [],
+      wifiData: [],
+      rawLogCount: 0,
+      analysisStart: startTimestampSec,
+      analysisEnd: endTimestampSec,
+      isLoadingLogs: true,
+      isLoadingMeta: true,
+      vitalCount: 0
+    }));
 
-      let allHits: any[] = [];
+    // Instantly transition UI to main dashboard view!
+    setData(initialSkeleton);
+    setIsLoading(false);
 
-      // Helper for fetching with retries
-      const fetchWithRetry = async (body: any): Promise<any> => {
-        for (let attempt = 1; attempt <= 2; attempt++) {
-          const response = await fetch('/api/fetch-data', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body)
-          });
+    // 2. PARALLEL PIPELINE A: OpenObserve Logs Fetching
+    const fetchOpenObservePipeline = async () => {
+      try {
+        const baseBody: any = {
+          mode: activeMode,
+          startTime: startTimestampMs * 1000, // Microseconds for OpenObserve!
+          endTime: endTimestampMs * 1000      // Microseconds for OpenObserve!
+        };
 
-          if (!response.ok) {
-            const contentType = response.headers.get("content-type");
-            if (contentType && contentType.includes("application/json")) {
-              const errorData = await response.json().catch(() => ({}));
-              throw new Error(errorData.error || `Server error: ${response.status}`);
-            } else {
+        const fetchWithRetry = async (body: any): Promise<any> => {
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            const response = await fetch('/api/fetch-data', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body)
+            });
+
+            if (!response.ok) {
               if (attempt < 2) { await new Promise(r => setTimeout(r, 1500)); continue; }
               const text = await response.text();
               throw new Error(`Server error (${response.status})`);
             }
+            return await response.json();
           }
-          return await response.json();
-        }
-      };
-
-      if (sourceTab === 'csv' && csvBatch.length > 0) {
-        const CHUNK_SIZE = 10;
-        for (let i = 0; i < csvBatch.length; i += CHUNK_SIZE) {
-          const chunk = csvBatch.slice(i, i + CHUNK_SIZE);
-          const result = await fetchWithRetry({ ...baseBody, batch: chunk });
-          if (result.hits) allHits = [...allHits, ...result.hits];
-        }
-      } else if (sourceTab === 'user') {
-        const result = await fetchWithRetry({ ...baseBody, userIds });
-        allHits = result.hits || [];
-      } else {
-        // Specific Device Names
-        if (deviceNames.length > 20) {
-          const CHUNK_SIZE = 20;
-          for (let i = 0; i < deviceNames.length; i += CHUNK_SIZE) {
-            const chunk = deviceNames.slice(i, i + CHUNK_SIZE);
-            const result = await fetchWithRetry({ ...baseBody, deviceNames: chunk });
-            if (result.hits) allHits = [...allHits, ...result.hits];
-          }
-        } else {
-          const result = await fetchWithRetry({ ...baseBody, deviceNames });
-          allHits = result.hits || [];
-        }
-      }
-      
-      const batchMap: Map<string, { startTime: number, endTime: number }> | undefined = sourceTab === 'csv' && csvBatch.length > 0 
-        ? new Map()
-        : undefined;
-
-      if (batchMap && sourceTab === 'csv') {
-        csvBatch.forEach(b => {
-          if (b.deviceName) batchMap.set(b.deviceName, b);
-          if (b.userId) batchMap.set(b.userId, b);
-        });
-      }
-
-      const requestedDevices = sourceTab === 'csv'
-        ? csvBatch.map(b => b.deviceName || b.userId || '')
-        : sourceTab === 'device' ? deviceNames : undefined;
-
-      const processed = processDeviceData(
-        allHits, 
-        config, 
-        Date.now() / 1000,
-        { start: startTimestamp * 1000, end: endTimestamp * 1000 },
-        batchMap,
-        requestedDevices
-      );
-      setData(processed);
-
-      // Fetch Recorder Info and then FSR data for all devices
-      const fetchAllMetaData = async (devices: DeviceRecord[]) => {
-        console.log(`Fetching metadata for ${devices.length} devices...`);
-        
-        const CHUNK_SIZE = 10; // Process 10 devices at a time to avoid browser request limits
-        const recorderResults: any[] = [];
-        const fsrResults: any[] = [];
-
-        // Helper for fetching with retries
-        const fetchWithRetry = async (url: string, options: any = {}, retries = 2) => {
-          for (let i = 0; i <= retries; i++) {
-            try {
-              const response = await fetch(url, options);
-              if (response.ok) return response;
-              if (response.status === 429) { // Rate limited
-                await new Promise(resolve => setTimeout(resolve, 1000 * (i + 1)));
-                continue;
-              }
-            } catch (e) {
-              if (i === retries) throw e;
-              await new Promise(resolve => setTimeout(resolve, 500 * (i + 1)));
-            }
-          }
-          return null;
         };
 
-        // Process in chunks
-        for (let i = 0; i < devices.length; i += CHUNK_SIZE) {
-          const chunk = devices.slice(i, i + CHUNK_SIZE);
-          
-          // 1. Fetch Recorder Info for chunk
-          const chunkRecorderResults = await Promise.all(chunk.map(async (device) => {
-            try {
-              const response = await fetchWithRetry(`/api/recorder-info?devicename=${device.devicename}`);
-              if (response && response.ok) {
-                const info = await response.json();
-                return { 
-                  devicename: device.devicename, 
-                  recorderId: info.RecorderId,
-                  ward: info.Ward,
-                  bed: info.Bed
-                };
-              }
-            } catch (e) {
-              console.error(`Error fetching recorder info for ${device.devicename}`, e);
+        let allHits: any[] = [];
+        if (sourceTab === 'csv' && csvBatch.length > 0) {
+          const CHUNK_SIZE = 10;
+          for (let i = 0; i < csvBatch.length; i += CHUNK_SIZE) {
+            const chunk = csvBatch.slice(i, i + CHUNK_SIZE);
+            const result = await fetchWithRetry({ ...baseBody, batch: chunk });
+            if (result.hits) allHits = [...allHits, ...result.hits];
+          }
+        } else if (sourceTab === 'user') {
+          const result = await fetchWithRetry({ ...baseBody, userIds });
+          allHits = result.hits || [];
+        } else {
+          if (deviceNames.length > 20) {
+            const CHUNK_SIZE = 20;
+            for (let i = 0; i < deviceNames.length; i += CHUNK_SIZE) {
+              const chunk = deviceNames.slice(i, i + CHUNK_SIZE);
+              const result = await fetchWithRetry({ ...baseBody, deviceNames: chunk });
+              if (result.hits) allHits = [...allHits, ...result.hits];
             }
-            return { devicename: device.devicename, recorderId: null, ward: null, bed: null };
-          }));
-          recorderResults.push(...chunkRecorderResults);
-
-          // 2. Fetch FSR data and properties for chunk
-          const chunkFsrResults = await Promise.all(chunk.map(async (device) => {
-            const info = chunkRecorderResults.find(r => r.devicename === device.devicename);
-            if (!device.analysisStart || !device.analysisEnd || !info?.recorderId) {
-              return { devicename: device.devicename, fsrData: [], fsrProperties: undefined };
-            }
-            
-            try {
-              const from = formatInTimeZone(device.analysisStart * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss");
-              const to = formatInTimeZone(device.analysisEnd * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss");
-              
-              // Fetch FSR Data using new Analysis logic
-              let fsrData = [];
-              try {
-                const fsrResponse = await fetchWithRetry(`/api/fsr-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`);
-                if (fsrResponse && fsrResponse.ok) {
-                  const rawData = await fsrResponse.json();
-                  fsrData = rawData.map((d: any) => ({
-                    ...d,
-                    FsrValue: d.fsr,
-                    unixTimestamp: d.time
-                  }));
-                }
-              } catch (e) {
-                console.error(`Error fetching FSR data for ${device.devicename}`, e);
-              }
-
-              // Fetch FSR Properties
-              let fsrProp: any = undefined;
-              try {
-                const propResponse = await fetchWithRetry(`/api/fsr-properties?deviceId=${info.recorderId}`);
-                if (propResponse && propResponse.ok) {
-                  fsrProp = await propResponse.json();
-                }
-              } catch (e) {
-                console.error(`Error fetching FSR properties for ${device.devicename}`, e);
-              }
-
-              const lowerThreshold = fsrProp ? fsrProp.FsrBaseline - fsrProp.FsrThreshold : null;
-              const fsrDataWithOccupancy = fsrData.map((d: any) => {
-                const val = d.FsrValue;
-                const isLow = lowerThreshold !== null && val < lowerThreshold;
-                return {
-                  ...d,
-                  isLowFsr: isLow,
-                  occupiedFsrValue: isLow ? null : val
-                };
-              });
-
-              return { devicename: device.devicename, fsrData: fsrDataWithOccupancy, fsrProperties: fsrProp };
-            } catch (e) {
-              console.error(`Error fetching FSR for ${device.devicename}`, e);
-            }
-            return { devicename: device.devicename, fsrData: [], fsrProperties: undefined };
-          }));
-          fsrResults.push(...chunkFsrResults);
-          
-          // 3. Fetch Deep Dive for chunk
-          const chunkDeepDiveResults = await Promise.all(chunk.map(async (device) => {
-            const info = chunkRecorderResults.find(r => r.devicename === device.devicename);
-            if (!device.analysisStart || !device.analysisEnd || !info?.recorderId) {
-              return { devicename: device.devicename, deepDive: null, operationalStatus: 'Inactive' as const };
-            }
-
-            try {
-              const pairLogsResponse = await fetchWithRetry(`/api/pair-logs?recorderId=${info.recorderId}`);
-              if (!pairLogsResponse || !pairLogsResponse.ok) return { devicename: device.devicename, deepDive: null, operationalStatus: 'Inactive' as const };
-              const pairLogs: PairLog[] = await pairLogsResponse.json();
-              
-              // State at end of duration
-              const analysisEndTime = device.analysisEnd;
-              const logsBeforeEnd = pairLogs.filter(l => new Date(l.CreatedAt).getTime() / 1000 <= analysisEndTime);
-              const stateAtEnd = logsBeforeEnd.length > 0 ? logsBeforeEnd[0] : (pairLogs.length > 0 ? pairLogs[pairLogs.length - 1] : null);
-              
-              const lastLog = pairLogs.length > 0 ? pairLogs[0] : null;
-
-              let userRecords: UserRecord[] = [];
-              
-              // 2. Fetch User Records using new OpenObserve Vitals logic
-              try {
-                const vitalsResponse = await fetchWithRetry(`/api/vitals-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`);
-                if (vitalsResponse && vitalsResponse.ok) {
-                  const rawVitals = await vitalsResponse.json();
-                  userRecords = (rawVitals || []).map((v: any) => ({
-                    Timestamp: v.time,
-                    HeartRate: v.HR === -1 ? null : v.HR,
-                    HeartRateConfidence: v.HRConf === -1 ? null : v.HRConf,
-                    BreathRate: v.BR === -1 ? null : v.BR,
-                    BreathRateConfidence: v.BRConf === -1 ? null : v.BRConf,
-                    BpDia: null,
-                    BpSys: null,
-                    SelectedHeartRate: v.HR === -1 ? null : v.HR,
-                    Spo2: null,
-                    UserId: stateAtEnd?.UserId || "unknown"
-                  }));
-                }
-              } catch (e) {
-                console.error(`Error fetching OpenObserve vitals for ${device.devicename}`, e);
-              }
-
-              // 3. Fallback to existing User Records if OpenObserve returned nothing and we have a UserId
-              if (userRecords.length === 0 && stateAtEnd?.UserId && stateAtEnd.Action === 'PAIRED') {
-                const fromStr = formatInTimeZone(device.analysisStart * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
-                const toStr = formatInTimeZone(device.analysisEnd * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
-                const recordsResponse = await fetchWithRetry(`/api/user-records?userId=${stateAtEnd.UserId}&from=${fromStr}&to=${toStr}`);
-                if (recordsResponse && recordsResponse.ok) {
-                  userRecords = await recordsResponse.json() || [];
-                }
-              }
-
-              const filteredRecords = (userRecords || []).filter(r => 
-                r.HeartRate !== null || 
-                r.BreathRate !== null || 
-                r.Spo2 !== null || 
-                r.BpSys !== null || 
-                r.BpDia !== null
-              );
-
-              const operationalStatus: 'Active' | 'Inactive' | 'Unpaired' = 
-                (!stateAtEnd || stateAtEnd.Action === 'UNPAIRED') 
-                  ? 'Unpaired' 
-                  : (filteredRecords.length > 0 ? 'Active' : 'Inactive');
-
-              return {
-                devicename: device.devicename,
-                operationalStatus,
-                deepDive: {
-                  lastPairLog: lastLog,
-                  pairLogs: pairLogs,
-                  userRecords: filteredRecords,
-                  isLoading: false,
-                  error: null
-                }
-              };
-            } catch (e) {
-              console.error(`Error fetching deep dive for ${device.devicename}`, e);
-            }
-            return { devicename: device.devicename, deepDive: null, operationalStatus: 'Inactive' as const };
-          }));
-
-          // Update state incrementally so user sees progress
-          setData(prev => prev.map(d => {
-            const recInfo = chunkRecorderResults.find(r => r.devicename === d.devicename);
-            const fsrInfo = chunkFsrResults.find(r => r.devicename === d.devicename);
-            const ddInfo = chunkDeepDiveResults.find(r => r.devicename === d.devicename);
-            
-            if (!recInfo && !fsrInfo && !ddInfo) return d;
-            
-            return { 
-              ...d, 
-              recorderId: recInfo?.recorderId || d.recorderId,
-              ward: recInfo?.ward || d.ward,
-              bed: recInfo?.bed || d.bed,
-              fsrData: fsrInfo?.fsrData || d.fsrData,
-              fsrProperties: fsrInfo?.fsrProperties || d.fsrProperties,
-              deepDive: ddInfo?.deepDive || d.deepDive,
-              operationalStatus: ddInfo?.operationalStatus || d.operationalStatus,
-              vitalCount: ddInfo?.deepDive ? ddInfo.deepDive.userRecords.length : d.vitalCount
-            };
-          }));
-
-          // Small pause between chunks to let browser breathe
-          if (i + CHUNK_SIZE < devices.length) {
-            await new Promise(resolve => setTimeout(resolve, 100));
+          } else {
+            const result = await fetchWithRetry({ ...baseBody, deviceNames });
+            allHits = result.hits || [];
           }
         }
+
+        setRawHits(allHits);
+
+        const batchMap: Map<string, { startTime: number, endTime: number }> | undefined = sourceTab === 'csv' && csvBatch.length > 0 
+          ? new Map()
+          : undefined;
+
+        if (batchMap && sourceTab === 'csv') {
+          csvBatch.forEach(b => {
+            if (b.deviceName) batchMap.set(b.deviceName, b);
+            if (b.userId) batchMap.set(b.userId, b);
+          });
+        }
+
+        const processed = processDeviceData(
+          allHits, 
+          config, 
+          Date.now() / 1000,
+          { start: startTimestampSec, end: endTimestampSec },
+          batchMap,
+          requestedDevices
+        );
+
+        // Merge processed log data into state
+        setData(prev => {
+          const merged = prev.map(existing => {
+            const matched = processed.find(p => p.devicename.toLowerCase() === existing.devicename.toLowerCase());
+            if (!matched) return { ...existing, isLoadingLogs: false, status: 'No Logs Found' as DeviceStatus };
+            return {
+              ...existing,
+              ...matched,
+              recorderId: existing.recorderId || matched.recorderId,
+              ward: existing.ward || matched.ward,
+              bed: existing.bed || matched.bed,
+              model: existing.model || matched.model,
+              orgName: existing.orgName && existing.orgName !== 'Unknown' ? existing.orgName : matched.orgName,
+              fsrData: existing.fsrData && existing.fsrData.length > 0 ? existing.fsrData : matched.fsrData,
+              fsrProperties: existing.fsrProperties || matched.fsrProperties,
+              telemetry: existing.telemetry || matched.telemetry,
+              deepDive: existing.deepDive || matched.deepDive,
+              vitalCount: existing.vitalCount || matched.vitalCount,
+              operationalStatus: existing.operationalStatus !== 'Inactive' ? existing.operationalStatus : matched.operationalStatus,
+              isLoadingLogs: false
+            };
+          });
+
+          // Include any newly resolved devices from user-id mode if not in initial skeleton
+          const existingNames = new Set(prev.map(p => p.devicename.toLowerCase()));
+          const extraDevices = processed
+            .filter(p => !existingNames.has(p.devicename.toLowerCase()))
+            .map(p => ({
+              ...p,
+              isLoadingLogs: false,
+              isLoadingMeta: false
+            }));
+
+          return [...merged, ...extraDevices];
+        });
+      } catch (err: any) {
+        console.error("Logs pipeline error:", err);
+        setData(prev => prev.map(d => ({ ...d, isLoadingLogs: false, status: 'Fetch Error' })));
+      }
+    };
+
+    // 3. PARALLEL PIPELINE B: Production Metadata & Telemetry Fetching
+    const fetchMetadataPipeline = async () => {
+      console.log(`Fetching metadata for ${initialSkeleton.length} devices...`);
+      const CHUNK_SIZE = 10;
+
+      const fetchWithRetry = async (url: string, options: any = {}, retries = 2) => {
+        for (let i = 0; i <= retries; i++) {
+          try {
+            const response = await fetch(url, options);
+            if (response.ok) return response;
+            if (response.status === 429) {
+              await new Promise(resolve => setTimeout(resolve, 1000 * (i + 1)));
+              continue;
+            }
+          } catch (e) {
+            if (i === retries) throw e;
+            await new Promise(resolve => setTimeout(resolve, 500 * (i + 1)));
+          }
+        }
+        return null;
       };
 
-      if (processed.length > 0) {
-        fetchAllMetaData(processed);
+      for (let i = 0; i < initialSkeleton.length; i += CHUNK_SIZE) {
+        const chunk = initialSkeleton.slice(i, i + CHUNK_SIZE);
+        
+        // 1. Fetch Recorder Info for chunk
+        const chunkRecorderResults = await Promise.all(chunk.map(async (device) => {
+          try {
+            const response = await fetchWithRetry(`/api/recorder-info?devicename=${device.devicename}`);
+            if (response && response.ok) {
+              const info = await response.json();
+              const collectorM = info.Model || info.Properties?.Model || info.Properties?.model || info.DeviceModel || '';
+              const recorderM = info.Recorders?.[0]?.Properties?.Model || info.Recorders?.[0]?.Properties?.model || info.Recorders?.[0]?.Model || '';
+              let combinedM = 'N/A';
+              if (collectorM && recorderM) {
+                if (collectorM.toLowerCase() === recorderM.toLowerCase()) {
+                  combinedM = collectorM;
+                } else {
+                  combinedM = `${collectorM}, ${recorderM}`;
+                }
+              } else if (collectorM) {
+                combinedM = collectorM;
+              } else if (recorderM) {
+                combinedM = recorderM;
+              }
+
+              return { 
+                devicename: device.devicename, 
+                recorderId: info.RecorderId,
+                ward: info.Ward,
+                bed: info.Bed,
+                model: combinedM,
+                org: info.OrganizationName || info.OrganizationId || info.orgName || null
+              };
+            }
+          } catch (e) {
+            console.error(`Error fetching recorder info for ${device.devicename}`, e);
+          }
+          return { devicename: device.devicename, recorderId: null, ward: null, bed: null, model: null, org: null };
+        }));
+
+        // 2. Fetch FSR data and properties for chunk
+        const chunkFsrResults = await Promise.all(chunk.map(async (device) => {
+          const info = chunkRecorderResults.find(r => r.devicename === device.devicename);
+          if (!device.analysisStart || !device.analysisEnd || !info?.recorderId) {
+            return { devicename: device.devicename, fsrData: [], fsrProperties: undefined };
+          }
+          
+          try {
+            let fsrData = [];
+            try {
+              const fsrResponse = await fetchWithRetry(`/api/fsr-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`);
+              if (fsrResponse && fsrResponse.ok) {
+                const rawData = await fsrResponse.json();
+                const safeRawData = Array.isArray(rawData) ? rawData : [];
+                fsrData = safeRawData.map((d: any) => ({
+                  ...d,
+                  FsrValue: d.fsr,
+                  unixTimestamp: d.time
+                }));
+              }
+            } catch (e) {
+              console.error(`Error fetching FSR data for ${device.devicename}`, e);
+            }
+
+            let fsrProp: any = undefined;
+            try {
+              const propResponse = await fetchWithRetry(`/api/fsr-properties?deviceId=${info.recorderId}`);
+              if (propResponse && propResponse.ok) {
+                fsrProp = await propResponse.json();
+              }
+            } catch (e) {
+              console.error(`Error fetching FSR properties for ${device.devicename}`, e);
+            }
+
+            const lowerThreshold = (fsrProp && fsrProp.FsrBaseline !== undefined && fsrProp.FsrThreshold !== undefined)
+              ? (fsrProp.FsrBaseline - fsrProp.FsrThreshold)
+              : 150;
+            const fsrDataWithOccupancy = fsrData.map((d: any) => {
+              const val = d.FsrValue;
+              const isLow = val < lowerThreshold;
+              return {
+                ...d,
+                isLowFsr: isLow,
+                occupiedFsrValue: isLow ? null : val
+              };
+            });
+
+            return { devicename: device.devicename, fsrData: fsrDataWithOccupancy, fsrProperties: fsrProp };
+          } catch (e) {
+            console.error(`Error fetching FSR for ${device.devicename}`, e);
+          }
+          return { devicename: device.devicename, fsrData: [], fsrProperties: undefined };
+        }));
+
+        // 3. Fetch Telemetry & Vitals for chunk
+        const chunkTelemetryResults = await Promise.all(chunk.map(async (device) => {
+          const info = chunkRecorderResults.find(r => r.devicename === device.devicename);
+          const targetRecId = info?.recorderId || device.devicename;
+          if (!device.analysisStart || !device.analysisEnd || !targetRecId) {
+            return { devicename: device.devicename, telemetry: null, operationalStatus: 'Inactive' as const };
+          }
+
+          try {
+            const pairLogsResponse = await fetchWithRetry(`/api/pair-logs?recorderId=${encodeURIComponent(targetRecId)}&deviceName=${encodeURIComponent(device.devicename)}`);
+            let pairLogsData = [];
+            if (pairLogsResponse && pairLogsResponse.ok) {
+              pairLogsData = await pairLogsResponse.json();
+            }
+            const pairLogs: PairLog[] = Array.isArray(pairLogsData) ? pairLogsData : [];
+            
+            const analysisEndTime = device.analysisEnd;
+            const logsBeforeEnd = pairLogs.filter(l => new Date(l.CreatedAt).getTime() / 1000 <= analysisEndTime);
+            const stateAtEnd = logsBeforeEnd.length > 0 ? logsBeforeEnd[0] : (pairLogs.length > 0 ? pairLogs[pairLogs.length - 1] : null);
+            const lastLog = pairLogs.length > 0 ? pairLogs[0] : null;
+
+            let userRecords: UserRecord[] = [];
+            
+            try {
+              const vitalsResponse = await fetchWithRetry(`/api/vitals-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`);
+              if (vitalsResponse && vitalsResponse.ok) {
+                const rawVitals = await vitalsResponse.json();
+                const safeRawVitals = Array.isArray(rawVitals) ? rawVitals : [];
+                userRecords = safeRawVitals.map((v: any) => ({
+                  Timestamp: v.time,
+                  HeartRate: v.HR === -1 ? null : v.HR,
+                  HeartRateConfidence: v.HRConf === -1 ? null : v.HRConf,
+                  BreathRate: v.BR === -1 ? null : v.BR,
+                  BreathRateConfidence: v.BRConf === -1 ? null : v.BRConf,
+                  BpDia: null,
+                  BpSys: null,
+                  SelectedHeartRate: v.HR === -1 ? null : v.HR,
+                  Spo2: null,
+                  UserId: stateAtEnd?.UserId || "unknown"
+                }));
+              }
+            } catch (e) {
+              console.error(`Error fetching OpenObserve vitals for ${device.devicename}`, e);
+            }
+
+            if (userRecords.length === 0 && stateAtEnd?.UserId && stateAtEnd.Action === 'PAIRED') {
+              const fromStr = formatInTimeZone(device.analysisStart * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
+              const toStr = formatInTimeZone(device.analysisEnd * 1000, 'UTC', "yyyy-MM-dd'T'HH:mm:ss'Z'");
+              const recordsResponse = await fetchWithRetry(`/api/user-records?userId=${stateAtEnd.UserId}&from=${fromStr}&to=${toStr}`);
+              if (recordsResponse && recordsResponse.ok) {
+                const legacyRecords = await recordsResponse.json();
+                userRecords = Array.isArray(legacyRecords) ? legacyRecords : [];
+              }
+            }
+
+            const filteredRecords = (userRecords || []).filter(r => 
+              r.HeartRate !== null || 
+              r.BreathRate !== null || 
+              r.Spo2 !== null || 
+              r.BpSys !== null || 
+              r.BpDia !== null
+            );
+
+            const operationalStatus: 'Active' | 'Inactive' | 'Unpaired' = 
+              (!stateAtEnd || stateAtEnd.Action === 'UNPAIRED') 
+                ? 'Unpaired' 
+                : (filteredRecords.length > 0 ? 'Active' : 'Inactive');
+
+            const telemetry: TelemetryData = {
+              lastPairLog: lastLog,
+              pairLogs: pairLogs,
+              userRecords: filteredRecords,
+              isLoading: false,
+              error: null
+            };
+
+            return {
+              devicename: device.devicename,
+              operationalStatus,
+              telemetry
+            };
+          } catch (e) {
+            console.error(`Error fetching telemetry for ${device.devicename}`, e);
+          }
+          return { devicename: device.devicename, telemetry: null, operationalStatus: 'Inactive' as const };
+        }));
+
+        // Update state incrementally per chunk
+        setData(prev => prev.map(d => {
+          const recInfo = chunkRecorderResults.find(r => r.devicename === d.devicename);
+          const fsrInfo = chunkFsrResults.find(r => r.devicename === d.devicename);
+          const telemetryInfo = chunkTelemetryResults.find(r => r.devicename === d.devicename);
+          
+          if (!recInfo && !fsrInfo && !telemetryInfo) return d;
+          
+          return { 
+            ...d, 
+            recorderId: recInfo?.recorderId || d.recorderId,
+            ward: recInfo?.ward || d.ward,
+            bed: recInfo?.bed || d.bed,
+            model: recInfo?.model || d.model,
+            orgName: recInfo?.org || d.orgName,
+            fsrData: fsrInfo?.fsrData || d.fsrData,
+            fsrProperties: fsrInfo?.fsrProperties || d.fsrProperties,
+            telemetry: telemetryInfo?.telemetry || d.telemetry,
+            deepDive: telemetryInfo?.telemetry || d.deepDive,
+            operationalStatus: telemetryInfo?.operationalStatus || d.operationalStatus,
+            vitalCount: telemetryInfo?.telemetry ? telemetryInfo.telemetry.userRecords.length : d.vitalCount,
+            isLoadingMeta: false
+          };
+        }));
+
+        if (i + CHUNK_SIZE < initialSkeleton.length) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
       }
-    } catch (error: any) {
-      console.error("Fetch error:", error);
-      alert(error.message || "Failed to fetch data from server. Please check your connection and credentials.");
-    } finally {
-      setIsLoading(false);
-    }
+    };
+
+    // Execute both pipelines concurrently!
+    fetchOpenObservePipeline();
+    fetchMetadataPipeline();
   };
 
   const getStatusVariant = (status: DeviceStatus) => {
@@ -1059,15 +1203,65 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
     'WiFi Issue': '#f97316',        // orange-500
   };
 
-  const getEventColor = (type: string) => {
-    switch (type) {
-      case 'low_confidence': return ISSUE_COLORS['Low Confidence'];
-      case 'low_fsr': return ISSUE_COLORS['Low FSR (Not Occupied)'];
-      case 'disconnect': return ISSUE_COLORS['Sheet Disconnected'];
-      case 'wifi_issue': return ISSUE_COLORS['WiFi Issue'];
-      case 'file_stuck': return ISSUE_COLORS['File Stuck'];
-      default: return '#71717a';
+  const getEventColor = (e: any) => {
+    if (!e) return '#71717a';
+    const type = (typeof e === 'string' ? e : e.type || '').toLowerCase();
+    const category = (e.category || '').toUpperCase();
+    const text = (e.text || '').toLowerCase();
+
+    if (category === 'ALERT' || type === 'alert_gen') {
+      return '#f43f5e'; // Rose-500 (Alert)
     }
+    if (category === 'SENSOR' || type === 'sensor') {
+      if (text.includes('sheet disconnected') || text.includes('disconnected')) {
+        return '#ef4444'; // Red-500 (Disconnect)
+      }
+      return '#d946ef'; // Fuchsia-500 (Sensor / POD)
+    }
+    if (type === 'low_confidence') {
+      return '#a855f7'; // Purple-500 (Low Confidence)
+    }
+    if (type === 'low_fsr') {
+      return '#eab308'; // Yellow-500 (Low FSR)
+    }
+    if (type === 'file_stuck' || text.includes('file stuck')) {
+      return '#6366f1'; // Indigo-500 (File Stuck)
+    }
+    if (type === 'wifi_issue' || text.includes('weak wifi') || text.includes('wifi')) {
+      if (text.includes('weak')) return '#fbbf24'; // Amber-400 (Weak WiFi)
+      return '#f97316'; // Orange-500 (WiFi Issue / Disconnected)
+    }
+    if (type === 'offline' || text.includes('offline')) {
+      return '#dc2626'; // Dark Red (Offline)
+    }
+    if (type === 'postcompute') {
+      return '#059669'; // Emerald-600 (Postcompute)
+    }
+    if (type === 'computeworker') {
+      return '#84cc16'; // Lime-500 (Computeworker)
+    }
+    if (type === 'precompute') {
+      return '#14b8a6'; // Teal-500 (Precompute)
+    }
+    if (type === 'compute') {
+      return '#10b981'; // Emerald-500 (Compute)
+    }
+    if (category === 'UPLOAD' || type === 'upload') {
+      if (text.includes('queue')) return '#06b6d4'; // Cyan-500 (Upload queue)
+      return '#3b82f6'; // Blue-500 (Upload activity)
+    }
+    if (category === 'MONITORING' || type === 'monitoring') {
+      if (text.includes('occupancy')) return '#eab308'; // Yellow-500
+      return '#ec4899'; // Pink-500 (Monitoring daemon)
+    }
+    if (category === 'STORAGE' || type === 'storage') {
+      return '#6366f1'; // Indigo-500 (Storage card)
+    }
+    if (category === 'NETWORK' || type === 'network') {
+      return '#3b82f6'; // Blue-500 (Network)
+    }
+    
+    return '#71717a'; // Zinc-500 fallback
   };
 
   const timelineData = useMemo(() => {
@@ -1083,13 +1277,59 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
       {/* Header */}
       <header className="sticky top-0 z-30 bg-white/80 backdrop-blur-md border-b border-zinc-200 px-6 py-4 flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 bg-white rounded-lg flex items-center justify-center shadow-sm border border-zinc-100 overflow-hidden">
-            <img 
-              src="https://www.dozee.ai/wp-content/uploads/2021/04/dozee-logo.png" 
-              alt="Logo" 
-              className="w-8 h-8 object-contain"
-              referrerPolicy="no-referrer"
-            />
+          <div className="w-10 h-10 flex items-center justify-center overflow-hidden">
+            <svg
+              viewBox="0 0 100 100"
+              className="w-10 h-10"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+            >
+              {/* Speech bubble/teardrop pointing bottom right */}
+              <path
+                d="M 50,4 C 24.6,4 4,24.6 4,50 C 4,75.4 24.6,96 50,96 C 60.1,96 70.3,92.5 78.4,86.2 L 92.5,92.5 C 94.3,93.3 96.3,91.3 95.5,89.5 L 89.2,75.4 C 95.5,67.3 96,57.1 96,50 C 96,24.6 75.4,4 50,4 Z"
+                fill="#1552b1"
+              />
+              {/* Magnifying glass handle */}
+              <line
+                x1="57"
+                y1="57"
+                x2="76"
+                y2="76"
+                stroke="white"
+                strokeWidth="5"
+                strokeLinecap="round"
+              />
+              {/* Magnifying glass outer head (ring) */}
+              <circle
+                cx="44"
+                cy="44"
+                r="18"
+                stroke="white"
+                strokeWidth="4"
+              />
+              {/* Inner eyeball ring */}
+              <circle
+                cx="44"
+                cy="44"
+                r="11"
+                stroke="white"
+                strokeWidth="2.5"
+              />
+              {/* Pupil */}
+              <circle
+                cx="44"
+                cy="44"
+                r="6"
+                fill="white"
+              />
+              {/* Reflection dot */}
+              <circle
+                cx="46.5"
+                cy="41.5"
+                r="1.8"
+                fill="#1552b1"
+              />
+            </svg>
           </div>
           <div>
             <h1 className="text-xl font-bold tracking-tight">Dozee Observability</h1>
@@ -1113,13 +1353,6 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
               )}
             </div>
           )}
-          <button 
-            onClick={onNavigateToFacility}
-            className="flex items-center gap-2 px-3 py-2 bg-emerald-600 text-white hover:bg-emerald-700 rounded-lg transition-colors text-xs font-bold shadow-sm"
-          >
-            <Building2 size={16} />
-            Facility Health
-          </button>
           <button 
             onClick={handleExportCSV}
             disabled={data.length === 0}
@@ -1208,7 +1441,7 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
 
                 <div className="min-h-[200px]">
                   {sourceTab === 'device' && (
-                    <div className="space-y-4">
+                    <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2 duration-300">
                       <div className="flex justify-between items-center">
                         <div className="flex items-center gap-2">
                           <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 block">
@@ -1225,11 +1458,11 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                           value={deviceInput}
                           onChange={(e) => setDeviceInput(e.target.value)}
                           placeholder="DOZ-10078, DOZ-10110..."
-                          className="w-full h-36 px-4 py-8 bg-white border border-zinc-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all resize-none font-mono"
+                          className="w-full h-36 px-4 py-3 bg-white border border-zinc-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all resize-none font-mono"
                         />
                         <button 
                           onClick={() => window.dispatchEvent(new CustomEvent('NAVIGATE_TO_INVENTORY'))}
-                          className="absolute right-4 bottom-4 p-2 bg-zinc-900 text-white rounded-lg opacity-0 group-hover:opacity-100 transition-all flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider"
+                          className="absolute right-4 bottom-4 p-2 bg-zinc-900 text-white rounded-lg opacity-0 group-hover:opacity-100 transition-all flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider cursor-pointer"
                         >
                           <Database size={14} />
                           Browse Master List
@@ -1398,6 +1631,17 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
             <div className="grid lg:grid-cols-3 gap-8">
               {/* Table Section */}
               <div className="lg:col-span-2 space-y-4">
+                {data.some(d => d.isLoadingLogs || d.isLoadingMeta) && (
+                  <div className="p-3 bg-emerald-50/90 border border-emerald-200/80 rounded-xl flex items-center justify-between text-xs text-emerald-950 shadow-sm transition-all">
+                    <div className="flex items-center gap-2 font-semibold">
+                      <Loader2 size={15} className="animate-spin text-emerald-600 shrink-0" />
+                      <span>Parallel Pipeline Running: Streaming logs & production metadata...</span>
+                    </div>
+                    <span className="text-[11px] text-emerald-800 font-mono font-medium bg-emerald-100 px-2.5 py-0.5 rounded-full border border-emerald-200 shrink-0">
+                      {data.filter(d => !d.isLoadingLogs && !d.isLoadingMeta).length} / {data.length} Ready
+                    </span>
+                  </div>
+                )}
                 <div className="flex flex-col sm:flex-row gap-4 justify-between items-start sm:items-center">
                   <div className="flex flex-col">
                     <h3 className="text-lg font-bold">Device Inventory</h3>
@@ -1450,6 +1694,47 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                   </div>
                 </div>
 
+                {/* Highly-crafted, interactive color legend for the timeline view */}
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 p-3 bg-white border border-zinc-200 rounded-xl text-[9px] text-zinc-500 font-medium shadow-sm">
+                  <span className="text-[10px] font-bold text-zinc-700 mr-1.5 flex items-center gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                    Timeline Legend:
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="Critical alerts (ALERT_GEN or ALERT tag)">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#f43f5e]" /> Alert
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="Physical disconnected state (SHEET_DISCONNECTED)">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#ef4444]" /> Disconnect
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="Weak signal (RSSI) or dropouts">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#f97316]" /> WiFi Issue
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="RSSI between threshold values">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#fbbf24]" /> Weak WiFi
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="Low FSR below custom threshold (Not Occupied)">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#eab308]" /> Low FSR
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="Low Heart Rate or Breath Rate confidence coefficients">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#a855f7]" /> Low Conf
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="File stuck in upload buffers or backlog">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#6366f1]" /> File Stuck
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="Sensor physical logging states (SD CARD, RTC)">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#d946ef]" /> Sensor/POD
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="Processing pipeline states (Precompute, Computeworker, Postcompute)">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#10b981]" /> Compute
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="File upload queues and task flow">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#3b82f6]" /> Upload
+                  </span>
+                  <span className="flex items-center gap-1 bg-zinc-50 hover:bg-zinc-100 px-2 py-0.5 rounded border border-zinc-100 transition-colors" title="Storage or memory logging status">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#ec4899]" /> Storage
+                  </span>
+                </div>
+
                 <Card className="h-[600px] flex flex-col">
                   <TableVirtuoso
                     data={filteredData}
@@ -1457,7 +1742,7 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                       <tr className="bg-zinc-50 text-zinc-500 text-xs uppercase tracking-wider font-semibold text-left border-b border-zinc-200">
                         <th className="px-6 py-4 bg-zinc-50">Device / Organization</th>
                         <th className="px-6 py-4 bg-zinc-50">Analysis Window</th>
-                        <th className="px-6 py-4 bg-zinc-50">Status</th>
+                        {/* <th className="px-6 py-4 bg-zinc-50">Status</th> */}
                         <th className="px-6 py-4 bg-zinc-50">Timeline Preview</th>
                         <th className="px-6 py-4 bg-zinc-50">FSR Preview</th>
                         <th className="px-6 py-4 bg-zinc-50">Issues</th>
@@ -1467,8 +1752,21 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                     itemContent={(index, device) => (
                       <>
                         <td className="px-6 py-4 border-b border-zinc-100">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <div className="font-medium">{device.devicename}</div>
+                            {(() => {
+                              const cat = getDeviceCategory(device.devicename, device.model);
+                              return (
+                                <span className={cn(
+                                  "px-1.5 py-0.5 rounded text-[8px] font-black uppercase tracking-wider",
+                                  cat === 'VS' ? "bg-purple-50 text-purple-700 border border-purple-200" :
+                                  cat === 'SE' ? "bg-teal-50 text-teal-700 border border-teal-200" :
+                                  "bg-zinc-100 text-zinc-650 border border-zinc-200"
+                                )}>
+                                  {cat}
+                                </span>
+                              );
+                            })()}
                             <div className="relative flex h-2 w-2">
                               {device.operationalStatus === 'Active' && (
                                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
@@ -1488,6 +1786,11 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                           <div className="text-[10px] text-zinc-500 truncate max-w-[150px]" title={device.orgName}>
                             {device.orgName}
                           </div>
+                          {device.model && (
+                            <div className="text-[10px] text-indigo-600 font-medium font-mono">
+                              Model: {device.model}
+                            </div>
+                          )}
                           <div className="text-[10px] text-zinc-400">
                             Last Upload: {device.lastUploadTime ? formatInTimeZone(device.lastUploadTime * 1000, 'UTC', 'MMM d, HH:mm') : 'N/A'}
                           </div>
@@ -1508,15 +1811,19 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                             to {device.analysisEnd ? formatInTimeZone(device.analysisEnd * 1000, 'UTC', 'MMM d, HH:mm') : 'N/A'}
                           </div>
                         </td>
-                        <td className="px-6 py-4 border-b border-zinc-100">
+                        {/* <td className="px-6 py-4 border-b border-zinc-100">
                           <Badge variant={getStatusVariant(device.status)}>{device.status}</Badge>
-                        </td>
+                        </td> */}
                         <td className="px-6 py-4 border-b border-zinc-100">
                           <div className="w-40 h-8 bg-zinc-50 rounded border border-zinc-100 relative overflow-hidden">
-                            {device.events.length > 0 ? (
+                            {device.isLoadingLogs || device.isLoadingMeta ? (
+                              <div className="w-full h-full bg-zinc-100 animate-pulse relative overflow-hidden">
+                                <div className="absolute inset-0 bg-gradient-to-r from-transparent via-emerald-200/30 to-transparent animate-shimmer" />
+                              </div>
+                            ) : device.events.length > 0 ? (
                               (() => {
-                                const min = device.events[0].timestamp;
-                                const max = device.events[device.events.length - 1].timestamp;
+                                const min = device.analysisStart || (device.events.length > 0 ? device.events[0].timestamp : 0);
+                                const max = device.analysisEnd || (device.events.length > 0 ? device.events[device.events.length - 1].timestamp : 0);
                                 const range = max - min || 1;
                                 const filteredEvents = device.events.length > 25 ? downsampleDataList(device.events, 25) : device.events;
                                 return filteredEvents.map((e, i) => (
@@ -1524,8 +1831,8 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                                     key={i} 
                                     className="absolute w-1 h-4 top-1/2 -translate-y-1/2 rounded-full opacity-60 hover:opacity-100 transition-opacity" 
                                     style={{ 
-                                      left: `${((e.timestamp - min) / range) * 95}%`,
-                                      backgroundColor: getEventColor(e.type) 
+                                      left: `${Math.max(0, Math.min(95, ((e.timestamp - min) / range) * 100))}%`,
+                                      backgroundColor: getEventColor(e) 
                                     }}
                                     title={`${formatInTimeZone(e.timestamp * 1000, 'UTC', 'MMM d, HH:mm')}: ${e.text}`}
                                   />
@@ -1540,7 +1847,7 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                         </td>
                         <td className="px-6 py-4 border-b border-zinc-100">
                           <div className="w-40 h-8 bg-zinc-50 rounded border border-zinc-100 relative overflow-hidden flex items-center justify-center">
-                            <Sparkline data={device.fsrData} properties={device.fsrProperties} />
+                            <Sparkline data={device.fsrData} properties={device.fsrProperties} isLoading={device.isLoadingLogs || device.isLoadingMeta || device.fsrData === undefined} />
                           </div>
                         </td>
                         <td className="px-6 py-4 border-b border-zinc-100">
@@ -1680,7 +1987,7 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                     Technical Methodology Summary
                   </h3>
                   <div className="p-6 bg-emerald-50/50 rounded-2xl border border-emerald-100 text-emerald-900 leading-relaxed">
-                    This dashboard provides a unified view of device health by correlating raw system logs from OpenObserve with actual vital records from the Vital API. It identifies root causes of data gaps—ranging from physical disconnects (Sheet Disconnected) to algorithmic low confidence—by analyzing thousands of log entries per device within a custom timeframe. The "Deep Dive" feature automatically traces a device's recorder ID to the currently paired user to verify if vitals were successfully processed at the server level, even when local compute logs appear problematic.
+                    This dashboard provides a unified view of device health by correlating raw system logs from OpenObserve with actual vital records from the Vital API. It identifies root causes of data gaps—ranging from physical disconnects (Sheet Disconnected) to algorithmic low confidence—by analyzing thousands of log entries per device within a custom timeframe. The Device Telemetry pipeline automatically traces a device's recorder ID to the currently paired user to verify if vitals were successfully processed at the server level, even when local compute logs appear problematic.
                   </div>
                 </div>
 
@@ -1709,7 +2016,7 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                         <Activity size={16} className="text-zinc-400" />
                         Vital Availability (Server-Side)
                       </h4>
-                      <p>Unlike previous versions that relied solely on local <code>postcompute</code> logs, this system performs a high-fidelity "Deep Dive":</p>
+                      <p>Unlike previous versions that relied solely on local <code>postcompute</code> logs, this system performs a high-fidelity Device Telemetry sync:</p>
                       <ol className="mt-2 space-y-2 list-decimal list-inside ml-1">
                         <li>Resolves <span className="font-bold">Device Name</span> → <span className="font-bold">RecorderId</span> (Internal API).</li>
                         <li>Retrieves most recent <span className="font-bold">Pairing Event</span> for that Recorder during the analysis window.</li>
@@ -1840,6 +2147,19 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                 </button>
                 <button
                   onClick={() => {
+                    setSettingsTab('deviceThresholds');
+                    setSyncStatusMsg(null);
+                  }}
+                  className={`pb-3 text-xs font-black uppercase tracking-widest transition-all cursor-pointer border-b-2 bg-transparent outline-none ${
+                    settingsTab === 'deviceThresholds'
+                      ? 'border-zinc-800 text-zinc-950 font-black'
+                      : 'border-transparent text-zinc-400 font-bold hover:text-zinc-650'
+                  }`}
+                >
+                  Device Types
+                </button>
+                <button
+                  onClick={() => {
                     setSettingsTab('grounding');
                     setSyncStatusMsg(null);
                   }}
@@ -1877,6 +2197,128 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                     unit="alerts"
                     onChange={(v) => setConfig({ ...config, alertFrequencyThreshold: v })}
                   />
+                </div>
+              )}
+
+              {/* Tab 2: Device-Type Parameters */}
+              {settingsTab === 'deviceThresholds' && (
+                <div className="space-y-6">
+                  <div className="bg-zinc-50 border border-zinc-150 p-1 rounded-xl flex">
+                    {(['VS', 'SE', 'Others'] as DeviceCategory[]).map((cat) => (
+                      <button
+                        key={cat}
+                        onClick={() => setSelectedCat(cat)}
+                        type="button"
+                        className={`flex-1 py-1.5 text-xs font-black rounded-lg cursor-pointer transition-all ${
+                          selectedCat === cat
+                            ? 'bg-white shadow text-zinc-950'
+                            : 'text-zinc-400 hover:text-zinc-600'
+                        }`}
+                      >
+                        {cat === 'Others' ? 'Others' : `${cat} Series`}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="space-y-5 bg-zinc-50/10 p-5 rounded-2xl border border-zinc-150 text-left">
+                    <div className="border-b border-zinc-100 pb-3 flex justify-between items-center">
+                      <div>
+                        <span className="text-[10px] font-black text-zinc-400 uppercase tracking-widest block">Active Configuration Group</span>
+                        <h3 className="text-xs font-black text-zinc-800 uppercase tracking-wider">
+                          {selectedCat === 'VS' ? 'VS Devices (High Sensitivity)' : selectedCat === 'SE' ? 'SE Devices (Standard)' : 'Others & NX (General/Other Models)'}
+                        </h3>
+                      </div>
+                      <span className="bg-emerald-50 text-emerald-700 font-mono text-[9px] px-2.5 py-1 rounded-full font-bold uppercase tracking-wider">
+                        Active
+                      </span>
+                    </div>
+
+                    <div className="space-y-4">
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-xs font-bold">
+                          <span className="text-zinc-700">WiFi Disconnect Limit</span>
+                          <span className="font-mono text-zinc-650">{deviceThresholds[selectedCat].wifiDisconnectCount} consecutive drops</span>
+                        </div>
+                        <input
+                          type="range"
+                          min="1"
+                          max="20"
+                          value={deviceThresholds[selectedCat].wifiDisconnectCount}
+                          onChange={(e) => updateDeviceCategoryThresholdField(selectedCat, 'wifiDisconnectCount', parseInt(e.target.value))}
+                          className="w-full h-1 bg-zinc-100 rounded-lg appearance-none cursor-pointer accent-zinc-800"
+                        />
+                        <p className="text-[10px] text-zinc-400 leading-normal">Triggers 'WiFi Disconnected' status when consecutive drop logs exceed this limit.</p>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-xs font-bold">
+                          <span className="text-zinc-700">Weak WiFi Signal Events limit</span>
+                          <span className="font-mono text-zinc-650">{deviceThresholds[selectedCat].weakWifiCount} logs</span>
+                        </div>
+                        <input
+                          type="range"
+                          min="1"
+                          max="150"
+                          value={deviceThresholds[selectedCat].weakWifiCount}
+                          onChange={(e) => updateDeviceCategoryThresholdField(selectedCat, 'weakWifiCount', parseInt(e.target.value))}
+                          className="w-full h-1 bg-zinc-100 rounded-lg appearance-none cursor-pointer accent-zinc-800"
+                        />
+                        <p className="text-[10px] text-zinc-400 leading-normal">Triggers 'Weak WiFi' status when low signal strength events cross this threshold.</p>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-xs font-bold">
+                          <span className="text-zinc-700">File Stuck limit</span>
+                          <span className="font-mono text-zinc-650">{deviceThresholds[selectedCat].fileStuckLimit} events</span>
+                        </div>
+                        <input
+                          type="range"
+                          min="0"
+                          max="15"
+                          value={deviceThresholds[selectedCat].fileStuckLimit}
+                          onChange={(e) => updateDeviceCategoryThresholdField(selectedCat, 'fileStuckLimit', parseInt(e.target.value))}
+                          className="w-full h-1 bg-zinc-100 rounded-lg appearance-none cursor-pointer accent-zinc-800"
+                        />
+                        <p className="text-[10px] text-zinc-400 leading-normal">Triggers 'File Stuck' status when file backlog count is higher than this value. (0 to disable)</p>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-xs font-bold">
+                          <span className="text-zinc-700">Packet Stream Drop Limit</span>
+                          <span className="font-mono text-zinc-650">{deviceThresholds[selectedCat].sampleDropLimit} dropouts</span>
+                        </div>
+                        <input
+                          type="range"
+                          min="1"
+                          max="80"
+                          value={deviceThresholds[selectedCat].sampleDropLimit}
+                          onChange={(e) => updateDeviceCategoryThresholdField(selectedCat, 'sampleDropLimit', parseInt(e.target.value))}
+                          className="w-full h-1 bg-zinc-100 rounded-lg appearance-none cursor-pointer accent-zinc-800"
+                        />
+                        <p className="text-[10px] text-zinc-400 leading-normal">Flags low data stream quality warnings once packet drops exceed this.</p>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-xs font-bold">
+                          <span className="text-zinc-700">Offline / Heartbeat Timeout</span>
+                          <span className="font-mono text-zinc-650">{deviceThresholds[selectedCat].offlineThreshold} minutes</span>
+                        </div>
+                        <input
+                          type="range"
+                          min="5"
+                          max="150"
+                          value={deviceThresholds[selectedCat].offlineThreshold}
+                          onChange={(e) => updateDeviceCategoryThresholdField(selectedCat, 'offlineThreshold', parseInt(e.target.value))}
+                          className="w-full h-1 bg-zinc-100 rounded-lg appearance-none cursor-pointer accent-zinc-800"
+                        />
+                        <p className="text-[10px] text-zinc-400 leading-normal">Marks the device status as 'Offline' if no telemetry log timestamps are seen for this long.</p>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 p-3 bg-zinc-50 border border-zinc-100 rounded-xl text-[10px] text-zinc-500 leading-relaxed">
+                      💡 <strong>Live Calibration:</strong> Adjustments made above persist dynamically inside local storage cache, meaning subsequent queries on the active dashboard will instantly reflect these model boundaries.
+                    </div>
+                  </div>
                 </div>
               )}
 

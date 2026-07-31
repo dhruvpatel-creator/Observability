@@ -67,6 +67,17 @@ export default function MasterInventory({ onBack, onAnalyze }: MasterInventoryPr
     }
   }, []);
 
+  useEffect(() => {
+    const handleFilter = (e: Event) => {
+      const orgName = (e as CustomEvent).detail;
+      if (orgName) {
+        setLocalSearchQuery(orgName);
+      }
+    };
+    window.addEventListener('FILTER_BY_ORG', handleFilter);
+    return () => window.removeEventListener('FILTER_BY_ORG', handleFilter);
+  }, []);
+
   const handleReauth = async () => {
     setIsAuthenticating(true);
     setError(null);

@@ -44,6 +44,7 @@ export type TimelineEvent = {
   type: 'low_confidence' | 'low_fsr' | 'disconnect' | 'file_stuck' | 'other' | 'critical' | 'warning' | 'info' | 'success' | 'wifi_issue' | 'offline' | 'sensor' | 'monitoring' | 'network' | 'upload' | 'storage' | 'compute' | 'alert_gen' | 'precompute' | 'computeworker' | 'postcompute';
   category?: 'SENSOR' | 'MONITORING' | 'NETWORK' | 'UPLOAD' | 'STORAGE' | 'COMPUTE' | 'ALERT';
   label?: string;
+  body_log_summary?: string;
 };
 
 export interface FsrDataPoint {
@@ -95,13 +96,15 @@ export interface UserRecord {
   UserId: string;
 }
 
-export interface DeepDiveData {
+export interface TelemetryData {
   lastPairLog: PairLog | null;
   pairLogs?: PairLog[];
   userRecords: UserRecord[];
   isLoading: boolean;
   error: string | null;
 }
+
+export type DeepDiveData = TelemetryData;
 
 export interface DeviceRecord {
   devicename: string;
@@ -116,6 +119,7 @@ export interface DeviceRecord {
   recorderId?: string;
   ward?: string;
   bed?: string;
+  model?: string;
   status: DeviceStatus;
   issues: string[];
   alertCount: number;
@@ -167,7 +171,10 @@ export interface DeviceRecord {
   uploadStuckCount?: number;
   fsrAvg?: number;
   wifiAvgRssi?: number;
-  deepDive?: DeepDiveData;
+  telemetry?: TelemetryData;
+  deepDive?: TelemetryData;
+  isLoadingLogs?: boolean;
+  isLoadingMeta?: boolean;
 }
 
 export interface FacilityStats {
