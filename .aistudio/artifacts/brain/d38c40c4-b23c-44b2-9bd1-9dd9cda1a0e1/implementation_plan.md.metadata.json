@@ -1,0 +1,6 @@
+{
+  "summary": "Implementation plan to restore the original single-query OpenObserve logic and disable the time-splitting/chunking mechanism, ensuring complete reliability when searching for more than 10-20 devices.",
+  "updatedAt": "2026-10-07T08:24:00.563613992Z",
+  "requestFeedback": true,
+  "userFacing": true
+}

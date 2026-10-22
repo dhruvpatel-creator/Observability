@@ -9,6 +9,8 @@ export interface DeviceTypeThresholds {
   fileStuckLimit: number;
   sampleDropLimit: number;
   offlineThreshold: number;
+  fsrBaseline: number;
+  fsrThreshold: number;
 }
 
 export type DeviceCategory = 'VS' | 'SE' | 'Others';
@@ -20,6 +22,8 @@ export const DEFAULT_DEVICE_THRESHOLDS: Record<DeviceCategory, DeviceTypeThresho
     fileStuckLimit: 2,
     sampleDropLimit: 25,
     offlineThreshold: 45, // heartbeat in minutes
+    fsrBaseline: 1024,
+    fsrThreshold: 874,
   },
   SE: {
     wifiDisconnectCount: 4,
@@ -27,6 +31,8 @@ export const DEFAULT_DEVICE_THRESHOLDS: Record<DeviceCategory, DeviceTypeThresho
     fileStuckLimit: 1,
     sampleDropLimit: 15,
     offlineThreshold: 30, // heartbeat in minutes
+    fsrBaseline: 1024,
+    fsrThreshold: 874,
   },
   Others: {
     wifiDisconnectCount: 5,
@@ -34,14 +40,23 @@ export const DEFAULT_DEVICE_THRESHOLDS: Record<DeviceCategory, DeviceTypeThresho
     fileStuckLimit: 1,
     sampleDropLimit: 10,
     offlineThreshold: 30, // heartbeat in minutes
+    fsrBaseline: 1024,
+    fsrThreshold: 874,
   }
 };
 
 export const getDeviceCategory = (devicename?: string, model?: string): DeviceCategory => {
   const name = String(devicename || '').toUpperCase();
   const mdl = String(model || '').toUpperCase();
-  if (name.startsWith('VS') || name.includes('VS') || mdl.includes('VS')) return 'VS';
-  if (name.startsWith('SE') || name.includes('SE') || mdl.includes('SE')) return 'SE';
+  
+  // Prioritize prefix / name indicators strictly to prevent models overriding it
+  if (name.startsWith('VS') || name.includes('VS-') || name.includes('VS_')) return 'VS';
+  if (name.startsWith('SE') || name.includes('SE-') || name.includes('SE_')) return 'SE';
+  
+  // If the name doesn't specify, check the model name
+  if (mdl.includes('SE')) return 'SE';
+  if (mdl.includes('VS')) return 'VS';
+  
   return 'Others';
 };
 

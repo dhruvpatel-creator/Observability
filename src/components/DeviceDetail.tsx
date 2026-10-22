@@ -3,8 +3,9 @@ import { motion } from 'motion/react';
 import { auth, googleProvider } from '../lib/firebase';
 import { signInWithPopup, GoogleAuthProvider } from 'firebase/auth';
 import { DeviceRecord, TimelineEvent, UserRecord, FsrProperties } from '../types';
-import { peakPreservingDownsample, eventPreservingDownsample } from '../utils';
+import { peakPreservingDownsample, eventPreservingDownsample, parseWifiRssiAndSpeed } from '../utils';
 import { DeeperDeepDive } from './DeeperDeepDive';
+import { SmartIssueRCAModal } from './SmartIssueRCAModal';
 import { 
   Activity, 
   Wifi, 
@@ -37,8 +38,15 @@ import {
   ChevronDown,
   ChevronUp,
   FileText,
-  Folder
+  Folder,
+  Gauge,
+  Download,
+  FileSpreadsheet,
+  Wrench,
+  ShieldCheck
 } from 'lucide-react';
+import { exportSingleDeviceToExcel, exportAllDevicesToExcel, exportSingleDeviceToCsv, exportAllDevicesToCsv, exportSingleDeviceToJson, exportAllDevicesToJson } from '../utils/exportAnalysis';
+import { FW_EVENTS_CATALOG, getFwEventByEventId, getFwEventByMetadata, resolvePipeline } from '../utils/fwEventsCatalog';
 import { 
   LineChart, 
   Line, 
@@ -58,6 +66,25 @@ import {
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { Cell } from 'recharts';
+
+function toEpochMs(val: any): number {
+  if (val === null || val === undefined) return 0;
+  if (typeof val === 'number') {
+    if (isNaN(val) || val <= 0) return 0;
+    if (val > 1e14) return Math.round(val / 1000); // microseconds -> ms
+    if (val < 1e10) return Math.round(val * 1000); // seconds -> ms
+    return Math.round(val); // milliseconds -> ms
+  }
+  if (typeof val === 'string') {
+    const num = Number(val);
+    if (!isNaN(num) && num > 0) {
+      return toEpochMs(num);
+    }
+    const parsed = new Date(val).getTime();
+    return isNaN(parsed) || parsed <= 0 ? 0 : parsed;
+  }
+  return 0;
+}
 
 function downsampleData<T>(arr: T[], maxPoints = 150): T[] {
   if (!arr || arr.length <= maxPoints) return arr;
@@ -133,6 +160,10 @@ const CollapsibleArticle: React.FC<{ article: any; onDelete: (id: string) => voi
 
 interface DeviceDetailProps {
   device: DeviceRecord;
+  onUpdateDevice?: (updatedDevice: DeviceRecord) => void;
+  allDevices?: DeviceRecord[];
+  analysisStart?: number;
+  analysisEnd?: number;
 }
 
 function cn(...inputs: ClassValue[]) {
@@ -187,11 +218,13 @@ interface FSRConfigFormProps {
   initialProps: FsrProperties;
   device: DeviceRecord;
   onPropsChange: (props: FsrProperties) => void;
+  onSavedProps?: (props: FsrProperties) => void;
 }
 const FSRConfigForm: React.FC<FSRConfigFormProps> = ({ 
   initialProps, 
   device, 
-  onPropsChange 
+  onPropsChange,
+  onSavedProps
 }) => {
   const [localFSR, setLocalFSR] = useState({
     baseline: String(initialProps.FsrBaseline),
@@ -203,6 +236,7 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
   const [isUpdating, setIsUpdating] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<{type: 'success' | 'error', message: string} | null>(null);
   const [showConfirm, setShowConfirm] = useState(false);
+  const [showFSRLogs, setShowFSRLogs] = useState(false);
 
   // Firestore FSR update audit trail logs
   const [logs, setLogs] = useState<any[]>([]);
@@ -224,27 +258,6 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
     }
   };
 
-  // Dynamic state for self-contained Google spreadsheet logging auth
-  const [localGoogleToken, setLocalGoogleToken] = useState<string | null>(localStorage.getItem('google_access_token'));
-  const [isConnecting, setIsConnecting] = useState(false);
-
-  const handleSheetAuth = async () => {
-    setIsConnecting(true);
-    try {
-      const result = await signInWithPopup(auth, googleProvider);
-      const credential = GoogleAuthProvider.credentialFromResult(result);
-      if (credential?.accessToken) {
-        localStorage.setItem('google_access_token', credential.accessToken);
-        setLocalGoogleToken(credential.accessToken);
-      }
-    } catch (e: any) {
-      console.error("Google linking error in FSR component:", e);
-    } finally {
-      setIsConnecting(false);
-    }
-  };
-
-  // Sync ONLY when the selected device's recorderId changes to prevent parent updates from wiping out active user typing
   useEffect(() => {
     setLocalFSR({
       baseline: String(initialProps.FsrBaseline ?? '1024'),
@@ -252,8 +265,8 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
       occBaseline: String(initialProps.OccupancyFsrBaseline ?? '400'),
       occDelta: String(initialProps.OccupancyFsrDelta ?? '200')
     });
-    setShowConfirm(false); // Reset inline confirm when device changes
-    fetchLogs(); // Load FSR change logs for the selected device
+    setShowConfirm(false);
+    fetchLogs();
   }, [device.recorderId]);
 
   const parseSafeInt = (str: string, fallback: number = 0) => {
@@ -261,14 +274,13 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
     return isNaN(val) ? fallback : val;
   };
 
-  // Debounce FSR props update on the outer component to prevent frame drops
   useEffect(() => {
     const timer = setTimeout(() => {
       onPropsChange({
-        FsrBaseline: parseSafeInt(localFSR.baseline),
-        FsrThreshold: parseSafeInt(localFSR.threshold),
-        OccupancyFsrBaseline: parseSafeInt(localFSR.occBaseline),
-        OccupancyFsrDelta: parseSafeInt(localFSR.occDelta)
+        FsrBaseline: parseSafeInt(localFSR.baseline, 1024),
+        FsrThreshold: parseSafeInt(localFSR.threshold, 874),
+        OccupancyFsrBaseline: parseSafeInt(localFSR.occBaseline, 400),
+        OccupancyFsrDelta: parseSafeInt(localFSR.occDelta, 200)
       });
     }, 500);
     return () => clearTimeout(timer);
@@ -276,7 +288,6 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
 
   const handleUpdateProps = async () => {
     if (!device.recorderId) return;
-    
     if (!showConfirm) {
       setShowConfirm(true);
       return;
@@ -287,21 +298,16 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
     setShowConfirm(false);
 
     const targetProps = {
-      FsrBaseline: parseSafeInt(localFSR.baseline),
-      FsrThreshold: parseSafeInt(localFSR.threshold),
-      OccupancyFsrBaseline: parseSafeInt(localFSR.occBaseline),
-      OccupancyFsrDelta: parseSafeInt(localFSR.occDelta)
+      FsrBaseline: parseSafeInt(localFSR.baseline, 1024),
+      FsrThreshold: parseSafeInt(localFSR.threshold, 874),
+      OccupancyFsrBaseline: parseSafeInt(localFSR.occBaseline, 400),
+      OccupancyFsrDelta: parseSafeInt(localFSR.occDelta, 200)
     };
-
-    const token = localStorage.getItem('google_access_token');
 
     try {
       const response = await fetch('/api/update-fsr-properties', {
         method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           deviceId: device.recorderId,
           userEmail: auth.currentUser?.email || 'unknown@dozee.io',
@@ -310,23 +316,10 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
       });
 
       if (response.ok) {
-        const data = await response.json();
-        let successMessage = 'FSR properties updated successfully!';
-        
-        if (data.loggedToFirestore) {
-          successMessage += ' (Logged securely to Database ✅)';
-        }
-        
-        if (data.loggedToSheet) {
-          successMessage += ' (Sheet logged ✅)';
-        } else if (token) {
-          successMessage += ` (Sheet log warning: ${data.sheetMsg || 'not updated'})`;
-        }
-        
-        setUpdateStatus({ type: 'success', message: successMessage });
+        setUpdateStatus({ type: 'success', message: 'FSR properties updated successfully! (Logged securely to Database ✅)' });
         setTimeout(() => setUpdateStatus(null), 8000);
-        
-        // Refresh the FSR audit log list from Firestore
+        onPropsChange(targetProps);
+        onSavedProps?.(targetProps);
         fetchLogs();
       } else {
         const err = await response.json();
@@ -352,10 +345,15 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
   return (
     <div className="bg-zinc-900 text-white p-6 rounded-2xl shadow-xl">
       <div className="flex items-center justify-between mb-6">
-        <h4 className="text-xs font-black uppercase tracking-widest text-white/50 flex items-center gap-2">
-          <Settings2 size={16} />
-          Update FSR Thresholds
-        </h4>
+        <div>
+          <h4 className="text-xs font-black uppercase tracking-widest text-white/70 flex items-center gap-2">
+            <Settings2 size={16} className="text-emerald-400" />
+            Update FSR Thresholds
+          </h4>
+          <p className="text-[10px] text-white/40 mt-0.5">
+            Configure hardware baseline resistance, sensitivity thresholds, and bed occupancy triggers.
+          </p>
+        </div>
         {updateStatus && (
           <div className={`text-[10px] font-bold px-3 py-1 rounded-full ${
             updateStatus.type === 'success' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'
@@ -365,58 +363,78 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
         )}
       </div>
       
-      <div className="grid grid-cols-2 gap-4">
-        <div className="space-y-1 opacity-60">
-          <label className="text-[9px] font-black uppercase tracking-widest text-white/20 flex justify-between">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        {/* FSR Baseline */}
+        <div className="space-y-1 bg-white/[0.02] p-3 rounded-xl border border-white/5">
+          <label className="text-[9px] font-black uppercase tracking-widest text-white/50 flex justify-between items-center">
             <span>Fsr Baseline</span>
-            <span className="text-[8px] font-bold tracking-normal text-rose-500/80 uppercase">Read Only</span>
           </label>
           <input 
             type="number"
-            disabled
             value={localFSR.baseline}
             onChange={(e) => setLocalFSR(prev => ({ ...prev, baseline: e.target.value }))}
-            className="w-full px-3 py-2 bg-zinc-800/50 border border-white/5 rounded-xl text-xs text-white/40 outline-none transition-all font-mono cursor-not-allowed"
+            placeholder="1024"
+            className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white focus:ring-1 focus:ring-emerald-500 outline-none transition-all font-mono"
           />
         </div>
-        <div className="space-y-1 opacity-60">
-          <label className="text-[9px] font-black uppercase tracking-widest text-white/20 flex justify-between">
+
+        {/* FSR Threshold */}
+        <div className="space-y-1 bg-white/[0.02] p-3 rounded-xl border border-white/5">
+          <label className="text-[9px] font-black uppercase tracking-widest text-white/50 flex justify-between items-center">
             <span>Fsr Threshold</span>
-            <span className="text-[8px] font-bold tracking-normal text-rose-500/80 uppercase">Read Only</span>
           </label>
           <input 
             type="number"
-            disabled
             value={localFSR.threshold}
             onChange={(e) => setLocalFSR(prev => ({ ...prev, threshold: e.target.value }))}
-            className="w-full px-3 py-2 bg-zinc-800/50 border border-white/5 rounded-xl text-xs text-white/40 outline-none transition-all font-mono cursor-not-allowed"
+            placeholder="874"
+            className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white focus:ring-1 focus:ring-emerald-500 outline-none transition-all font-mono"
           />
         </div>
-        <div className="space-y-1">
-          <label className="text-[9px] font-black uppercase tracking-widest text-white/30">Occupancy Baseline</label>
+
+        {/* Occupancy Baseline */}
+        <div className="space-y-1 bg-white/[0.02] p-3 rounded-xl border border-white/5">
+          <label className="text-[9px] font-black uppercase tracking-widest text-white/50 flex justify-between items-center">
+            <span>Occupancy Baseline</span>
+          </label>
           <input 
             type="number"
             value={localFSR.occBaseline}
             onChange={(e) => setLocalFSR(prev => ({ ...prev, occBaseline: e.target.value }))}
-            className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs focus:ring-1 focus:ring-emerald-500 outline-none transition-all font-mono"
+            placeholder="400"
+            className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white focus:ring-1 focus:ring-emerald-500 outline-none transition-all font-mono"
           />
         </div>
-        <div className="space-y-1">
-          <label className="text-[9px] font-black uppercase tracking-widest text-white/30">Occupancy Delta</label>
+
+        {/* Occupancy Delta */}
+        <div className="space-y-1 bg-white/[0.02] p-3 rounded-xl border border-white/5">
+          <label className="text-[9px] font-black uppercase tracking-widest text-white/50 flex justify-between items-center">
+            <span>Occupancy Delta</span>
+          </label>
           <input 
             type="number"
             value={localFSR.occDelta}
             onChange={(e) => setLocalFSR(prev => ({ ...prev, occDelta: e.target.value }))}
-            className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs focus:ring-1 focus:ring-emerald-500 outline-none transition-all font-mono"
+            placeholder="200"
+            className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-xl text-xs text-white focus:ring-1 focus:ring-emerald-500 outline-none transition-all font-mono"
           />
         </div>
       </div>
 
       <div className="mt-6 flex justify-end items-center gap-3">
+        <button
+          type="button"
+          onClick={() => setShowFSRLogs(!showFSRLogs)}
+          className="mr-auto px-3 py-1.5 text-[10px] font-black uppercase text-emerald-400 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 rounded-lg transition-colors flex items-center gap-1 cursor-pointer"
+        >
+          <History size={12} />
+          <span>{showFSRLogs ? "Hide Logs ▲" : "Show Change Log ▼"}</span>
+        </button>
+
         {showConfirm ? (
           <>
             <span className="text-[10px] text-amber-400 font-bold animate-pulse">
-              Are you sure? Confirm changes:
+              Confirm changes:
             </span>
             <button 
               onClick={() => setShowConfirm(false)}
@@ -430,7 +448,7 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
               className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-zinc-950 rounded-lg text-[10px] font-bold flex items-center gap-1.5 transition-all shadow-md shadow-amber-950 cursor-pointer"
             >
               <Check size={12} />
-              Confirm & Save
+              Confirm
             </button>
           </>
         ) : (
@@ -454,73 +472,50 @@ const FSRConfigForm: React.FC<FSRConfigFormProps> = ({
         )}
       </div>
 
-      {/* Google Sheets Logging indicator */}
-      <div className="mt-5 pt-4 border-t border-white/5 flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <div className={`h-1.5 w-1.5 rounded-full ${localGoogleToken ? 'bg-emerald-500 animate-pulse' : 'bg-zinc-600'}`} />
-          <span className="text-[10px] text-white/50 font-medium">
-            {localGoogleToken 
-              ? `Google Sheets Logging Active (as ${auth.currentUser?.email || 'Dozee Tech User'})` 
-              : 'Log changes to Google Sheets'}
-          </span>
-        </div>
-        {!localGoogleToken ? (
-          <button
-            onClick={handleSheetAuth}
-            disabled={isConnecting}
-            className="text-[9px] font-black uppercase tracking-wider text-emerald-400 hover:text-emerald-300 disabled:opacity-50 transition-colors cursor-pointer"
-          >
-            {isConnecting ? 'Linking...' : 'Link Sheet'}
-          </button>
-        ) : (
-          <span className="text-[9px] font-black uppercase tracking-wider text-emerald-400">
-            Linked
-          </span>
-        )}
-      </div>
-
       {/* FSR Update Audit Logs History */}
-      <div className="mt-6 pt-6 border-t border-white/5">
-        <h5 className="text-[10px] font-black uppercase tracking-widest text-white/50 mb-3 flex items-center gap-2">
-          <History size={14} className="text-emerald-500" />
-          FSR Calibration Audit Trail (Firestore Database)
-        </h5>
-        
-        {isLoadingLogs ? (
-          <div className="text-[10px] text-white/30 animate-pulse py-2">Loading audit trail...</div>
-        ) : logs.length === 0 ? (
-          <div className="text-[10px] text-white/30 italic py-2">No persistent logs recorded for this device yet. Logs will appear here once saved.</div>
-        ) : (
-          <div className="max-h-40 overflow-y-auto space-y-2 pr-1 scrollbar-thin scrollbar-thumb-zinc-800">
-            {logs.map((log) => (
-              <div key={log.id} className="bg-white/5 border border-white/5 rounded-xl p-3 text-[10px] hover:bg-white/10 transition-colors">
-                <div className="flex justify-between items-center mb-1">
-                  <span className="font-semibold text-emerald-400">{log.userEmail}</span>
-                  <span className="text-white/40 font-mono text-[9px]">{new Date(log.timestamp).toLocaleString()}</span>
+      {showFSRLogs && (
+        <div className="mt-6 pt-6 border-t border-white/5">
+          <h5 className="text-[10px] font-black uppercase tracking-widest text-white/50 mb-3 flex items-center gap-2">
+            <History size={14} className="text-emerald-500" />
+            FSR Calibration Audit Trail (Firestore Database)
+          </h5>
+          
+          {isLoadingLogs ? (
+            <div className="text-[10px] text-white/30 animate-pulse py-2">Loading audit trail...</div>
+          ) : logs.length === 0 ? (
+            <div className="text-[10px] text-white/30 italic py-2">No persistent logs recorded for this device yet.</div>
+          ) : (
+            <div className="max-h-40 overflow-y-auto space-y-2 pr-1 scrollbar-thin scrollbar-thumb-zinc-800">
+              {logs.map((log) => (
+                <div key={log.id} className="bg-white/5 border border-white/5 rounded-xl p-3 text-[10px] hover:bg-white/10 transition-colors">
+                  <div className="flex justify-between items-center mb-1">
+                    <span className="font-semibold text-emerald-400">{log.userEmail}</span>
+                    <span className="text-white/40 font-mono text-[9px]">{new Date(log.timestamp).toLocaleString(undefined, { timeZone: 'UTC' })} UTC</span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-2 text-white/80 font-mono text-[9px] mt-1 bg-black/20 p-1.5 rounded-lg">
+                    <div>
+                      <span className="text-white/30 block uppercase text-[7px] font-sans">Baseline</span>
+                      <span className="font-bold text-amber-400">{log.FsrBaseline}</span>
+                    </div>
+                    <div>
+                      <span className="text-white/30 block uppercase text-[7px] font-sans">Threshold</span>
+                      <span className="font-bold text-amber-400">{log.FsrThreshold}</span>
+                    </div>
+                    <div>
+                      <span className="text-white/30 block uppercase text-[7px] font-sans">Occ Base</span>
+                      <span className="font-bold text-emerald-400">{log.OccupancyFsrBaseline}</span>
+                    </div>
+                    <div>
+                      <span className="text-white/30 block uppercase text-[7px] font-sans">Occ Delta</span>
+                      <span className="font-bold text-emerald-400">{log.OccupancyFsrDelta}</span>
+                    </div>
+                  </div>
                 </div>
-                <div className="grid grid-cols-4 gap-2 text-white/80 font-mono text-[9px] mt-1 bg-black/20 p-1.5 rounded-lg">
-                  <div>
-                    <span className="text-white/30 block uppercase text-[7px] font-sans">Baseline</span>
-                    <span className="font-bold text-amber-400">{log.FsrBaseline}</span>
-                  </div>
-                  <div>
-                    <span className="text-white/30 block uppercase text-[7px] font-sans">Threshold</span>
-                    <span className="font-bold text-amber-400">{log.FsrThreshold}</span>
-                  </div>
-                  <div>
-                    <span className="text-white/30 block uppercase text-[7px] font-sans">Occ Base</span>
-                    <span className="font-bold text-emerald-400">{log.OccupancyFsrBaseline}</span>
-                  </div>
-                  <div>
-                    <span className="text-white/30 block uppercase text-[7px] font-sans">Occ Delta</span>
-                    <span className="font-bold text-emerald-400">{log.OccupancyFsrDelta}</span>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };
@@ -697,11 +692,19 @@ const PairingStatusTimeline: React.FC<{
     anomalyNote?: string;
   } | null>(null);
 
-  const [showTable, setShowTable] = useState<boolean>(true);
+  const [showTable, setShowTable] = useState<boolean>(false);
 
   const processedData = useMemo(() => {
     if (!pairLogs || pairLogs.length === 0) {
-      return { sortedLogs: [], lineSegments: [], anomalyCount: 0, timeSpanMs: safeMaxTime - safeMinTime };
+      return { 
+        sortedLogs: [], 
+        lineSegments: [], 
+        anomalyCount: 0, 
+        timeSpanMs: Math.max(1, safeMaxTime - safeMinTime),
+        timelineMinTime: safeMinTime,
+        timelineMaxTime: safeMaxTime,
+        analysisWindowRange: { fromPct: 0, toPct: 100 }
+      };
     }
 
     const sorted = [...pairLogs]
@@ -723,7 +726,21 @@ const PairingStatusTimeline: React.FC<{
       .filter(d => d.timestamp > 0)
       .sort((a, b) => a.timestamp - b.timestamp);
 
-    const timeSpan = Math.max(1, safeMaxTime - safeMinTime);
+    const allTimestamps = sorted.map(d => d.timestamp);
+    const earliestTs = allTimestamps.length > 0 ? Math.min(...allTimestamps) : safeMinTime;
+    const latestTs = allTimestamps.length > 0 ? Math.max(...allTimestamps) : safeMaxTime;
+    const lastLog = sorted[sorted.length - 1];
+    const isCurrentlyPaired = lastLog?.action === 'PAIRED';
+
+    // Whole history domain: from earliest recorded event across all time up to now (if paired) or max
+    const timelineMinTime = earliestTs;
+    const timelineMaxTime = Math.max(latestTs, isCurrentlyPaired ? Date.now() : safeMaxTime);
+    const timeSpan = Math.max(1000, timelineMaxTime - timelineMinTime);
+
+    const analysisWindowRange = {
+      fromPct: Math.max(0, Math.min(100, ((safeMinTime - timelineMinTime) / timeSpan) * 100)),
+      toPct: Math.max(0, Math.min(100, ((safeMaxTime - timelineMinTime) / timeSpan) * 100)),
+    };
 
     const lineSegments: Array<{
       id: string;
@@ -743,8 +760,8 @@ const PairingStatusTimeline: React.FC<{
       const curr = sorted[i];
       const next = sorted[i + 1];
 
-      const fromPct = Math.max(0, Math.min(100, ((curr.timestamp - safeMinTime) / timeSpan) * 100));
-      const toPct = Math.max(0, Math.min(100, ((next.timestamp - safeMinTime) / timeSpan) * 100));
+      const fromPct = Math.max(0, Math.min(100, ((curr.timestamp - timelineMinTime) / timeSpan) * 100));
+      const toPct = Math.max(0, Math.min(100, ((next.timestamp - timelineMinTime) / timeSpan) * 100));
 
       if (curr.action === 'PAIRED' && next.action === 'UNPAIRED') {
         lineSegments.push({
@@ -775,42 +792,21 @@ const PairingStatusTimeline: React.FC<{
       }
     }
 
-    // Handle ongoing active paired session extending to the end of the timeline window (safeMaxTime)
-    if (sorted.length > 0) {
-      const lastLog = sorted[sorted.length - 1];
-      if (lastLog.action === 'PAIRED') {
-        const fromPct = Math.max(0, Math.min(100, ((lastLog.timestamp - safeMinTime) / timeSpan) * 100));
-        const toPct = 100;
-        if (fromPct < 100) {
-          lineSegments.push({
-            id: `seg_active_ongoing`,
-            fromTs: lastLog.timestamp,
-            toTs: safeMaxTime,
-            fromPct,
-            toPct,
-            fromUser: lastLog.userId,
-            toUser: lastLog.userId,
-            isAnomaly: false,
-          });
-        }
-      }
-
-      // Handle case where device was already paired prior to safeMinTime up to first UNPAIRED log
-      const firstLog = sorted[0];
-      if (firstLog.action === 'UNPAIRED' && firstLog.timestamp > safeMinTime) {
-        const toPct = Math.max(0, Math.min(100, ((firstLog.timestamp - safeMinTime) / timeSpan) * 100));
-        if (toPct > 0) {
-          lineSegments.push({
-            id: `seg_initial_prior_paired`,
-            fromTs: safeMinTime,
-            toTs: firstLog.timestamp,
-            fromPct: 0,
-            toPct,
-            fromUser: firstLog.userId,
-            toUser: firstLog.userId,
-            isAnomaly: false,
-          });
-        }
+    // Handle ongoing active paired session extending to the end of the whole history window
+    if (sorted.length > 0 && lastLog && lastLog.action === 'PAIRED') {
+      const fromPct = Math.max(0, Math.min(100, ((lastLog.timestamp - timelineMinTime) / timeSpan) * 100));
+      const toPct = 100;
+      if (fromPct < 100) {
+        lineSegments.push({
+          id: `seg_active_ongoing`,
+          fromTs: lastLog.timestamp,
+          toTs: timelineMaxTime,
+          fromPct,
+          toPct,
+          fromUser: lastLog.userId,
+          toUser: lastLog.userId,
+          isAnomaly: false,
+        });
       }
     }
 
@@ -819,100 +815,128 @@ const PairingStatusTimeline: React.FC<{
       lineSegments,
       anomalyCount,
       timeSpanMs: timeSpan,
+      timelineMinTime,
+      timelineMaxTime,
+      analysisWindowRange
     };
   }, [pairLogs, safeMinTime, safeMaxTime]);
 
-  const { sortedLogs, lineSegments, anomalyCount, timeSpanMs } = processedData;
+  const { sortedLogs, lineSegments, anomalyCount, timeSpanMs, timelineMinTime, timelineMaxTime, analysisWindowRange } = processedData;
 
   if (!pairLogs || pairLogs.length === 0) {
     return (
-      <div className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
-        <h4 className="text-xs font-black uppercase tracking-widest text-zinc-900 flex items-center gap-2 mb-2">
+      <div className="bg-white p-4 rounded-2xl border border-zinc-100 shadow-sm">
+        <h4 className="text-xs font-black uppercase tracking-widest text-zinc-900 flex items-center gap-2 mb-1.5">
           <LinkIcon size={14} className="text-emerald-500" />
           Pairing Status Timeline
         </h4>
-        <div className="p-4 bg-zinc-50 rounded-xl text-center text-xs font-mono text-zinc-500 border border-zinc-200/80">
-          No pairing or unpairing log events found within this analysis timeframe.
+        <div className="p-3 bg-zinc-50 rounded-xl text-center text-xs font-mono text-zinc-500 border border-zinc-200/80">
+          No pairing or unpairing log events found across device history.
         </div>
       </div>
     );
   }
 
-  const yAxisDateLabel = new Date(safeMinTime).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' }) + ' UTC';
-
   const xTicks = useMemo(() => {
     const ticks = [];
-    for (let i = 0; i <= 3; i++) {
-      const ts = safeMinTime + (timeSpanMs * (i / 3));
+    const count = 4;
+    for (let i = 0; i <= count; i++) {
+      const ts = timelineMinTime + (timeSpanMs * (i / count));
       const date = new Date(ts);
+      const isMultiYear = timeSpanMs > 300 * 86400000;
+      const dateStr = date.toLocaleDateString(undefined, { 
+        day: 'numeric', 
+        month: 'short', 
+        year: isMultiYear ? '2-digit' : undefined, 
+        timeZone: 'UTC' 
+      });
       const timeStr = date.toISOString().substring(11, 16);
-      const dateStr = date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
-      ticks.push({ pct: (i / 3) * 100, label: `${dateStr} ${timeStr}` });
+      ticks.push({ 
+        pct: (i / count) * 100, 
+        label: `${dateStr} ${timeStr}` 
+      });
     }
     return ticks;
-  }, [safeMinTime, timeSpanMs]);
+  }, [timelineMinTime, timeSpanMs]);
 
   return (
-    <div className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-3 border-b border-zinc-100">
-        <div className="flex items-center gap-3">
+    <div className="bg-white p-4 rounded-2xl border border-zinc-100 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 pb-2 border-b border-zinc-100">
+        <div className="flex items-center gap-2.5">
           <h4 className="text-xs font-black uppercase tracking-widest text-zinc-900 flex items-center gap-2">
             <LinkIcon size={14} className="text-emerald-500" />
             Pairing Status Timeline
           </h4>
 
           {anomalyCount > 0 ? (
-            <div className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-500/10 text-amber-700 border border-amber-500/30 flex items-center gap-1.5 animate-pulse">
-              <AlertTriangle size={13} className="text-amber-500 shrink-0" />
-              <span>Consecutive Pair Anomaly Flagged ({anomalyCount})</span>
+            <div className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/10 text-amber-700 border border-amber-500/30 flex items-center gap-1 animate-pulse">
+              <AlertTriangle size={12} className="text-amber-500 shrink-0" />
+              <span>Consecutive Pair Anomaly ({anomalyCount})</span>
             </div>
           ) : (
-            <div className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1">
+            <div className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1">
               <CheckCircle size={11} className="text-emerald-500" />
               <span>Normal Sequence</span>
             </div>
           )}
+          <span className="text-[10px] font-bold text-zinc-500 bg-zinc-100 px-2 py-0.5 rounded-md border border-zinc-200/60 font-mono">
+            Whole History
+          </span>
         </div>
 
-        <div className="flex items-center gap-4 text-[11px] font-medium text-zinc-600">
+        <div className="flex items-center gap-3 text-[10.5px] font-medium text-zinc-600">
           <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" />
+            <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
             <span>PAIRED</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-rose-500 inline-block" />
+            <span className="w-2 h-2 rounded-full bg-rose-500 inline-block" />
             <span>UNPAIRED</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <span className="w-4 h-0.5 bg-emerald-500 inline-block" />
-            <span>Active Paired Session</span>
+            <span className="w-3.5 h-0.5 bg-emerald-500 inline-block" />
+            <span>Active Session</span>
           </div>
           {anomalyCount > 0 && (
-            <div className="flex items-center gap-1.5 text-amber-700 font-bold">
-              <span className="w-4 h-0.5 bg-amber-500 border-b border-dashed border-amber-600 inline-block" />
-              <span>Consecutive Pair Anomaly</span>
+            <div className="flex items-center gap-1 text-amber-700 font-bold">
+              <span className="w-3.5 h-0.5 bg-amber-500 border-b border-dashed border-amber-600 inline-block" />
+              <span>Anomaly</span>
             </div>
           )}
         </div>
       </div>
 
-      <div className="flex items-stretch gap-3 mb-4">
-        <div className="w-28 shrink-0 flex flex-col justify-between py-2 px-2.5 bg-zinc-50 border border-zinc-200/80 rounded-xl text-[10px] font-mono text-zinc-600">
+      <div className="flex items-stretch gap-2.5 mb-2.5">
+        <div className="w-24 sm:w-28 shrink-0 flex flex-col justify-between py-1.5 px-2 bg-zinc-50 border border-zinc-200/80 rounded-xl text-[9px] font-mono text-zinc-600">
           <div className="font-bold text-zinc-800 flex items-center gap-1">
-            <Clock size={11} className="text-emerald-600" />
-            <span>Y: Timeline</span>
+            <Clock size={10} className="text-emerald-600" />
+            <span>Whole History</span>
           </div>
-          <div className="my-auto font-bold text-emerald-700 bg-emerald-100/60 px-1.5 py-1 rounded text-center border border-emerald-200/60 leading-tight">
-            Single Line<br />
-            <span className="text-[9px] text-zinc-600 font-normal">{yAxisDateLabel}</span>
+          <div className="my-auto font-bold text-emerald-700 bg-emerald-100/60 px-1 py-0.5 rounded text-center border border-emerald-200/60 leading-tight text-[8px]">
+            Full Span<br />
+            <span className="text-[7.5px] text-zinc-600 font-normal">
+              {new Date(timelineMinTime).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })} – {new Date(timelineMaxTime).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' })}
+            </span>
           </div>
-          <div className="text-zinc-400 text-[9px] text-right truncate">
-            {new Date(safeMinTime).toISOString().substring(0, 10)}
+          <div className="text-zinc-400 text-[8px] text-right truncate">
+            {sortedLogs.length} events
           </div>
         </div>
 
-        <div className="flex-1 bg-zinc-50 rounded-xl p-4 border border-zinc-200/80 relative flex flex-col justify-between min-h-[110px]">
-          <div className="relative w-full my-auto h-8 flex items-center">
+        <div className="flex-1 bg-zinc-50 rounded-xl p-3 border border-zinc-200/80 relative flex flex-col justify-between min-h-[84px]">
+          <div className="relative w-full my-auto h-6 flex items-center">
+            {/* Analysis Window Indicator Overlay */}
+            {analysisWindowRange && analysisWindowRange.toPct > analysisWindowRange.fromPct && (
+              <div
+                style={{ 
+                  left: `${analysisWindowRange.fromPct}%`, 
+                  width: `${Math.max(1, analysisWindowRange.toPct - analysisWindowRange.fromPct)}%` 
+                }}
+                className="absolute inset-y-0 bg-emerald-500/10 border-x border-emerald-500/30 rounded pointer-events-none"
+                title="Active Analysis Window Duration"
+              />
+            )}
+
             <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-0.5 bg-zinc-200 rounded-full" />
 
             <svg className="absolute inset-0 w-full h-full overflow-visible pointer-events-none">
@@ -932,7 +956,7 @@ const PairingStatusTimeline: React.FC<{
 
             <div className="absolute inset-0 w-full h-full flex items-center">
               {sortedLogs.map((log, idx) => {
-                const pct = Math.max(0, Math.min(100, ((log.timestamp - safeMinTime) / timeSpanMs) * 100));
+                const pct = Math.max(0, Math.min(100, ((log.timestamp - timelineMinTime) / timeSpanMs) * 100));
                 const isPaired = log.action === 'PAIRED';
 
                 return (
@@ -955,7 +979,7 @@ const PairingStatusTimeline: React.FC<{
                       <span className="absolute -inset-1.5 rounded-full bg-amber-400/50 animate-ping" />
                     )}
 
-                    <div className={`w-3.5 h-3.5 rounded-full transition-transform group-hover/dot:scale-150 border-2 border-white shadow-md ${
+                    <div className={`w-3 h-3 rounded-full transition-transform group-hover/dot:scale-150 border-2 border-white shadow-md ${
                       isPaired 
                         ? log.isAnomaly ? 'bg-amber-500 ring-2 ring-amber-400' : 'bg-emerald-500'
                         : 'bg-rose-500'
@@ -968,7 +992,7 @@ const PairingStatusTimeline: React.FC<{
             {hoveredLog && (
               <div 
                 style={{ left: `${Math.min(85, Math.max(15, hoveredLog.x))}%` }}
-                className="absolute bottom-full mb-3 -translate-x-1/2 bg-zinc-900 text-white p-2.5 rounded-xl text-[11px] shadow-xl z-30 border border-zinc-700 pointer-events-none min-w-[200px]"
+                className="absolute bottom-full mb-2.5 -translate-x-1/2 bg-zinc-900 text-white p-2 rounded-xl text-[10.5px] shadow-xl z-30 border border-zinc-700 pointer-events-none min-w-[190px]"
               >
                 <div className="font-bold font-mono text-zinc-300 border-b border-zinc-800 pb-1 mb-1">
                   {new Date(hoveredLog.createdAt).toLocaleString(undefined, { timeZone: 'UTC' })} UTC
@@ -984,8 +1008,8 @@ const PairingStatusTimeline: React.FC<{
                   <div>Recorder ID: <span className="text-zinc-200 font-mono">{hoveredLog.recorderId}</span></div>
                 </div>
                 {hoveredLog.isAnomaly && (
-                  <div className="mt-1.5 p-1 rounded bg-amber-950/80 border border-amber-700/60 text-amber-300 text-[10px] font-medium flex items-center gap-1">
-                    <AlertTriangle size={11} className="shrink-0 text-amber-400" />
+                  <div className="mt-1 p-1 rounded bg-amber-950/80 border border-amber-700/60 text-amber-300 text-[9.5px] font-medium flex items-center gap-1">
+                    <AlertTriangle size={10} className="shrink-0 text-amber-400" />
                     <span>{hoveredLog.anomalyNote}</span>
                   </div>
                 )}
@@ -993,7 +1017,7 @@ const PairingStatusTimeline: React.FC<{
             )}
           </div>
 
-          <div className="relative w-full pt-2 border-t border-zinc-200/60 flex items-center justify-between text-[10px] font-mono text-zinc-500">
+          <div className="relative w-full pt-1.5 border-t border-zinc-200/60 flex items-center justify-between text-[9px] font-mono text-zinc-500">
             {xTicks.map((tick, i) => (
               <span 
                 key={i} 
@@ -1009,42 +1033,48 @@ const PairingStatusTimeline: React.FC<{
         </div>
       </div>
 
-      {/* Expandable Pairing Logs History Table */}
-      <div className="pt-2 border-t border-zinc-100">
+      {/* Condense Pairing Events History Log */}
+      <div className="pt-1.5 border-t border-zinc-100">
         <button
           type="button"
           onClick={() => setShowTable(!showTable)}
-          className="w-full py-2 px-3 bg-zinc-50 hover:bg-zinc-100/80 transition-colors rounded-xl flex items-center justify-between text-xs font-bold text-zinc-700 border border-zinc-200/80 cursor-pointer"
+          className="w-full py-1.5 px-2.5 bg-zinc-50 hover:bg-zinc-100/80 transition-colors rounded-xl flex items-center justify-between text-xs font-bold text-zinc-700 border border-zinc-200/80 cursor-pointer"
         >
           <div className="flex items-center gap-2">
-            <LinkIcon size={14} className="text-emerald-600" />
-            <span>Pairing Events History Log ({sortedLogs.length} Records)</span>
+            <LinkIcon size={12} className="text-emerald-600" />
+            <span className="text-[11px]">Pairing Events History ({sortedLogs.length} Records)</span>
+            <span className="text-[10px] text-zinc-400 font-normal hidden sm:inline">
+              • {sortedLogs.filter(l => l.action === 'PAIRED').length} Paired, {sortedLogs.filter(l => l.action === 'UNPAIRED').length} Unpaired
+              {anomalyCount > 0 && <span className="text-amber-600 font-semibold ml-1">• {anomalyCount} Anomaly</span>}
+            </span>
           </div>
           <span className="text-[10px] text-zinc-500 font-mono">
-            {showTable ? 'Hide Table ▲' : 'Show Table ▼'}
+            {showTable ? 'Hide Logs ▲' : 'Show Logs ▼'}
           </span>
         </button>
 
         {showTable && (
-          <div className="mt-3 overflow-x-auto rounded-xl border border-zinc-200/80 bg-white shadow-xs">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-zinc-50/90 text-zinc-500 font-semibold border-b border-zinc-200/80 text-[11px]">
+          <div className="mt-2 overflow-x-auto rounded-xl border border-zinc-200/80 bg-white shadow-xs max-h-48 overflow-y-auto">
+            <table className="w-full text-left text-[10.5px]">
+              <thead className="bg-zinc-50/90 text-zinc-500 font-semibold border-b border-zinc-200/80 text-[10px] sticky top-0 bg-zinc-50 z-10">
                 <tr>
-                  <th className="p-2.5 pl-3 font-mono">Timestamp (UTC)</th>
-                  <th className="p-2.5">Action</th>
-                  <th className="p-2.5 font-mono">User ID / Patient</th>
-                  <th className="p-2.5 font-mono">Recorder ID</th>
-                  <th className="p-2.5 pr-3">Status Note</th>
+                  <th className="py-1 px-2.5 font-mono">Timestamp (UTC)</th>
+                  <th className="py-1 px-2">Action</th>
+                  <th className="py-1 px-2 font-mono">User ID / Patient</th>
+                  <th className="py-1 px-2 font-mono">Recorder ID</th>
+                  <th className="py-1 px-2.5">Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-zinc-100 font-mono text-[11px] text-zinc-700">
+              <tbody className="divide-y divide-zinc-100 font-mono text-[10px] text-zinc-700">
                 {sortedLogs.slice().reverse().map((log, idx) => (
                   <tr key={idx} className="hover:bg-emerald-50/30 transition-colors">
-                    <td className="p-2.5 pl-3 font-bold text-zinc-800 whitespace-nowrap">
-                      {new Date(log.createdAt).toLocaleString(undefined, { timeZone: 'UTC' })} UTC
+                    <td className="py-1 px-2.5 font-semibold text-zinc-800 whitespace-nowrap">
+                      {new Date(log.createdAt).toLocaleString(undefined, { 
+                        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC' 
+                      })} UTC
                     </td>
-                    <td className="p-2.5">
-                      <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-bold text-[10px] ${
+                    <td className="py-1 px-2 whitespace-nowrap">
+                      <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold ${
                         log.action === 'PAIRED' 
                           ? 'bg-emerald-100 text-emerald-800 border border-emerald-300/80' 
                           : 'bg-rose-100 text-rose-800 border border-rose-300/80'
@@ -1053,20 +1083,20 @@ const PairingStatusTimeline: React.FC<{
                         {log.action}
                       </span>
                     </td>
-                    <td className="p-2.5 text-zinc-600 font-medium truncate max-w-[180px]">
+                    <td className="py-1 px-2 text-zinc-600 font-medium truncate max-w-[160px]">
                       {log.userId}
                     </td>
-                    <td className="p-2.5 text-zinc-500 truncate max-w-[180px]">
+                    <td className="py-1 px-2 text-zinc-500 truncate max-w-[140px]">
                       {log.recorderId}
                     </td>
-                    <td className="p-2.5 pr-3 text-zinc-500 font-sans text-[11px]">
+                    <td className="py-1 px-2.5 text-zinc-500 font-sans text-[10px] whitespace-nowrap">
                       {idx === 0 && log.action === 'PAIRED' ? (
                         <span className="text-emerald-700 font-bold flex items-center gap-1">
-                          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                          Active Session
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                          Active
                         </span>
                       ) : (
-                        <span>Logged Event</span>
+                        <span className="text-zinc-400">Logged</span>
                       )}
                     </td>
                   </tr>
@@ -1080,8 +1110,16 @@ const PairingStatusTimeline: React.FC<{
   );
 };
 
-const DeviceDetail: React.FC<DeviceDetailProps> = ({ device }) => {
-  const [logFidelityMode, setLogFidelityMode] = useState<'peak_preserved' | 'high_detail' | 'raw'>('peak_preserved');
+const DeviceDetail: React.FC<DeviceDetailProps> = ({ 
+  device, 
+  onUpdateDevice,
+  allDevices,
+  analysisStart,
+  analysisEnd
+}) => {
+  const [logFidelityMode, setLogFidelityMode] = useState<'scale_downed' | 'high_detail' | 'raw'>('scale_downed');
+  const [selectedPipeline, setSelectedPipeline] = useState<string>('All');
+  const [showExportMenu, setShowExportMenu] = useState(false);
   const [fsrProps, setFsrProps] = useState<FsrProperties>(device.fsrProperties || {
     FsrBaseline: 1024,
     FsrThreshold: 874,
@@ -1112,12 +1150,42 @@ const DeviceDetail: React.FC<DeviceDetailProps> = ({ device }) => {
 
   // custom SQL query module
   const [showSqlEditor, setShowSqlEditor] = useState(false);
-  const [sqlQueryInput, setSqlQueryInput] = useState(`SELECT body_timestamp, body_app_name, body_log_data_eventname, body_log_summary
+  const [showSmartRcaModal, setShowSmartRcaModal] = useState(false);
+  const [sqlQueryInput, setSqlQueryInput] = useState(`SELECT body_timestamp, body_app_name, body_log_data_eventname, body_log_data_eventtype, body_log_summary
 FROM "default"
 WHERE body_log_data_devicename = '${device.devicename}'
 ORDER BY body_timestamp DESC
 LIMIT 100`);
   const [isRunningSqlAnalysis, setIsRunningSqlAnalysis] = useState(false);
+
+  // Device Firmware Version state (GIT_TAG)
+  const [currentFwVersion, setCurrentFwVersion] = useState<string | null>(device.fwVersion || null);
+  const [isLoadingFw, setIsLoadingFw] = useState(false);
+
+  useEffect(() => {
+    if (device.fwVersion) {
+      setCurrentFwVersion(device.fwVersion);
+      return;
+    }
+    if (!device.devicename) return;
+
+    let isMounted = true;
+    setIsLoadingFw(true);
+    fetch(`/api/device-fw-version?devicename=${encodeURIComponent(device.devicename)}`)
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (isMounted && data && data.fwVersion) {
+          setCurrentFwVersion(data.fwVersion);
+          device.fwVersion = data.fwVersion;
+        }
+      })
+      .catch(err => console.warn("Failed to fetch FW version:", err))
+      .finally(() => {
+        if (isMounted) setIsLoadingFw(false);
+      });
+
+    return () => { isMounted = false; };
+  }, [device.devicename, device.fwVersion]);
 
   // RAG Grounding Knowledge Base State
   const [knowledgeArticles, setKnowledgeArticles] = useState<any[]>([]);
@@ -1402,30 +1470,32 @@ LIMIT 100`);
   const fsrFilter = fsrProps.FsrBaseline - fsrProps.FsrThreshold;
   const fsrData = useMemo(() => {
     return (device.fsrData || []).map(d => {
-      const timestamp = d.unixTimestamp ? d.unixTimestamp * 1000 : new Date(d.Timestamp).getTime();
-      let avg = d.values ? d.values.reduce((a, b: number) => a + b, 0) / d.values.length : d.FsrValue;
+      const rawTs = d.unixTimestamp ?? (d.time !== undefined ? d.time : d.Timestamp);
+      const timestamp = toEpochMs(rawTs);
+      let avg = d.values ? d.values.reduce((a: number, b: number) => a + b, 0) / d.values.length : (d.FsrValue ?? d.fsr);
       if (isNaN(avg)) avg = 0;
       return {
-        timestamp: isNaN(timestamp) ? 0 : timestamp,
+        timestamp,
         avg,
         avgHigh: (!isNaN(avg) && !isNaN(fsrFilter) && avg > fsrFilter) ? avg : null,
       };
-    }).filter(d => d.timestamp !== 0).sort((a, b) => a.timestamp - b.timestamp);
-  }, [device.fsrData, fsrProps.FsrBaseline, fsrProps.FsrThreshold]);
+    }).filter(d => d.timestamp > 0).sort((a, b) => a.timestamp - b.timestamp);
+  }, [device.fsrData, fsrProps.FsrBaseline, fsrProps.FsrThreshold, fsrFilter]);
 
   // Process Vitals Data (Memoized)
   const vitalsData = useMemo(() => {
     const userRecords = device.telemetry?.userRecords || device.deepDive?.userRecords || [];
     return userRecords.map((d: UserRecord) => {
-      const timestamp = new Date(d.Timestamp).getTime();
+      const rawTs = d.Timestamp || (d as any).unixTimestamp || (d as any).time;
+      const timestamp = toEpochMs(rawTs);
       return {
-        timestamp: isNaN(timestamp) ? 0 : timestamp,
+        timestamp,
         hr: d.HeartRate || d.SelectedHeartRate || 0,
         br: d.BreathRate || 0,
         hrConf: d.HeartRateConfidence || 0,
         brConf: d.BreathRateConfidence || 0,
       };
-    }).filter(d => d.timestamp !== 0).sort((a, b) => a.timestamp - b.timestamp);
+    }).filter(d => d.timestamp > 0).sort((a, b) => a.timestamp - b.timestamp);
   }, [device.telemetry?.userRecords, device.deepDive?.userRecords]);
 
   // Process Events for Graph (Memoized)
@@ -1434,60 +1504,223 @@ LIMIT 100`);
       let y = 1;
       let color = '#71717a'; // Default Zinc
       const type = (e.type || '').toLowerCase();
-      const category = e.category;
+      let category: any = e.category;
       const text = (e.text || '').toLowerCase();
 
-      // Grouping by Pipeline Order (Layered)
-      if (category === 'ALERT' || type === 'alert_gen') {
-        y = 9;
-        color = '#ef4444'; // Red
-      } else if (category === 'MONITORING' || type === 'monitoring') {
-        y = 8;
-        if (text.includes('occupancy')) color = '#eab308'; // Yellow
-        else if (text.includes('resident')) color = '#f97316'; // Orange
-        else color = '#ec4899'; // Pink
-      } else if (type === 'postcompute') {
-        y = 7;
-        color = '#059669'; // Emerald 600
-      } else if (type === 'compute' || type === 'computeworker' || type === 'low_confidence' || type === 'low_fsr') {
-        y = 6;
-        if (type === 'low_confidence') color = '#a855f7'; // Purple
-        else if (type === 'low_fsr') color = '#eab308'; // Yellow
-        else color = '#10b981'; // Emerald 500
-      } else if (type === 'precompute') {
-        y = 5;
-        color = '#34d399'; // Emerald 400
-      } else if (category === 'UPLOAD' || type === 'upload') {
-        y = 4;
-        if (text.includes('file stuck')) color = '#f97316'; // Red-orange (Orange 500)
-        else color = '#3b82f6'; // Blue
-      } else if (category === 'NETWORK' || type === 'network' || type === 'wifi_issue') {
-        y = 3;
-        if (text.includes('weak wifi')) color = '#ef4444'; // Red
-        else if (text.includes('online')) color = '#86efac'; // Very light green (Green 300)
-        else color = '#f97316'; // Orange
-      } else if (category === 'STORAGE' || type === 'storage' || type === 'file_stuck') {
-        y = 2;
-        color = '#6366f1'; // Indigo
-      } else if (category === 'SENSOR' || type === 'sensor') {
-        y = 1;
-        if (text.includes('sheet disconnected')) color = '#ef4444'; // Red
-        else color = '#d946ef'; // Fuchsia
+      // Check catalog lookup
+      let lookupEvent = e.eventId ? getFwEventByEventId(e.eventId) : undefined;
+      if (!lookupEvent) {
+        const cleanText = (e.text || '').trim();
+        const cleanLabel = (e.label || '').trim();
+        lookupEvent = getFwEventByEventId(cleanText) || getFwEventByEventId(cleanLabel);
+      }
+      if (!lookupEvent && (e.eventName || e.eventType)) {
+        lookupEvent = getFwEventByMetadata(e.eventName, e.eventType);
       }
 
-      const timestamp = e.timestamp * 1000;
+      const resolvedPipe = resolvePipeline(e.eventName, e.eventType, lookupEvent, e.category);
+      
+      const nameUpper = String(e.eventName || lookupEvent?.eventName || '').toUpperCase();
+      const typeUpper = String(e.eventType || lookupEvent?.eventType || '').toUpperCase();
+      const valUpper = String(lookupEvent?.value || '').toUpperCase();
+      
+      const isSheet1 = nameUpper === 'SHEET1' || typeUpper === 'SHEET1' || text.includes('sheet 1') || text.includes('sheet1');
+      const isSheet2 = nameUpper === 'SHEET2' || typeUpper === 'SHEET2' || text.includes('sheet 2') || text.includes('sheet2');
+      const isOnlineStatus = nameUpper === 'ONLINE_STATUS' || typeUpper === 'ONLINE_STATUS' || text.includes('online status') || text.includes('online_status');
+      
+      const isDisconnected = 
+        text.includes('disconnected') || 
+        text.includes('disconnect') || 
+        valUpper === 'DISCONNECTED' ||
+        type === 'disconnected';
+
+      const isOnBed = 
+        e.eventId === 'EVN_ON_BED_ID' || 
+        lookupEvent?.eventId === 'EVN_ON_BED_ID' || 
+        valUpper === 'ON_BED' ||
+        text.includes('on bed') || 
+        text.includes('on_bed') || 
+        text.includes('on-bed');
+
+      const isOffBed = 
+        e.eventId === 'EVN_OFF_BED_ID' || 
+        lookupEvent?.eventId === 'EVN_OFF_BED_ID' || 
+        valUpper === 'OFF_BED' ||
+        text.includes('off bed') || 
+        text.includes('off_bed') || 
+        text.includes('off-bed') || 
+        text.includes('out of bed') || 
+        text.includes('out_of_bed');
+
+      if (category === 'ALERT' || type === 'alert_gen') {
+        y = 10; // Shifting ALERT to Y = 10
+        color = '#ef4444'; // Red
+        category = 'ALERT';
+      } else if ((isSheet1 || isSheet2 || isOnlineStatus) && isDisconnected) {
+        y = 1; // Sensor
+        color = '#ef4444'; // Red
+        category = 'SENSOR';
+      } else if (isOnBed) {
+        y = 9; // Monitoring
+        color = '#38bdf8'; // Light blue
+        category = 'MONITORING';
+      } else if (isOffBed) {
+        y = 9; // Monitoring
+        color = '#f97316'; // Orange
+        category = 'MONITORING';
+      } else if (lookupEvent || e.eventName || e.eventType) {
+        const isBedOccupancy = e.eventId === 'EVN_ON_BED_ID' || e.eventId === 'EVN_OFF_BED_ID' || 
+                             (lookupEvent?.eventId === 'EVN_ON_BED_ID' || lookupEvent?.eventId === 'EVN_OFF_BED_ID') ||
+                             (e.eventName === 'BED_OCCUPANCY') || (e.eventType === 'BED_OCCUPANCY');
+
+        if (isBedOccupancy) {
+          category = 'MONITORING';
+          y = 9;
+          color = '#eab308'; // Yellow (Occupancy)
+        } else {
+          category = resolvedPipe === 'FW Diagnostics' ? 'FW_DIAGNOSTICS' : resolvedPipe.toUpperCase() as any;
+          const level = lookupEvent?.level || (type === 'critical' || type === 'error' || type === 'alert_gen' ? 'ERROR' : type === 'warning' ? 'WARN' : 'INFO');
+          const isCriticalOrError = level === 'ERROR' || level === 'CRITICAL';
+
+          if (resolvedPipe === 'Sensor') {
+            y = 1;
+            color = isCriticalOrError ? '#ef4444' : '#d946ef';
+          } else if (resolvedPipe === 'FW Diagnostics') {
+            y = 2;
+            color = isCriticalOrError ? '#ef4444' : '#8b5cf6'; // Violet
+          } else if (resolvedPipe === 'Storage') {
+            y = 3;
+            color = isCriticalOrError ? '#ef4444' : '#6366f1';
+          } else if (resolvedPipe === 'Network') {
+            y = 4;
+            color = isCriticalOrError ? '#ef4444' : '#f97316';
+          } else if (resolvedPipe === 'Upload') {
+            y = 5;
+            color = isCriticalOrError ? '#ef4444' : '#3b82f6';
+          }
+        }
+      } else {
+        // Fallback for standard/legacy events
+        // Grouping by Pipeline Order (Layered)
+        if (category === 'ALERT' || type === 'alert_gen') {
+          y = 10; // Shifting ALERT to Y = 10
+          color = '#ef4444'; // Red
+        } else if (category === 'FW_DIAGNOSTICS' || type === 'fw_diagnostics') {
+          y = 2;
+          color = '#8b5cf6'; // Violet
+        } else if (category === 'MONITORING' || type === 'monitoring') {
+          y = 9;
+          if (text.includes('occupancy')) color = '#eab308'; // Yellow
+          else if (text.includes('resident')) color = '#f97316'; // Orange
+          else color = '#ec4899'; // Pink
+        } else if (type === 'postcompute') {
+          y = 8;
+          color = '#059669'; // Emerald 600
+        } else if (type === 'compute' || type === 'computeworker' || type === 'low_confidence' || type === 'low_fsr') {
+          y = 7;
+          if (type === 'low_confidence') color = '#a855f7'; // Purple
+          else if (type === 'low_fsr') color = '#eab308'; // Yellow
+          else color = '#10b981'; // Emerald 500
+        } else if (type === 'precompute') {
+          y = 6;
+          color = '#34d399'; // Emerald 400
+        } else if (category === 'UPLOAD' || type === 'upload') {
+          y = 5;
+          if (text.includes('file stuck')) color = '#f97316'; // Red-orange (Orange 500)
+          else color = '#3b82f6'; // Blue
+        } else if (category === 'NETWORK' || type === 'network' || type === 'wifi_issue') {
+          y = 4;
+          if (text.includes('weak wifi')) color = '#ef4444'; // Red
+          else if (text.includes('online')) color = '#86efac'; // Very light green (Green 300)
+          else color = '#f97316'; // Orange
+        } else if (category === 'STORAGE' || type === 'storage' || type === 'file_stuck') {
+          y = 3;
+          color = '#6366f1'; // Indigo
+        } else if (category === 'SENSOR' || type === 'sensor') {
+          y = 1;
+          if (text.includes('sheet disconnected')) color = '#ef4444'; // Red
+          else color = '#d946ef'; // Fuchsia
+        }
+      }
+
+      const timestamp = toEpochMs(e.timestamp);
 
       return {
-        timestamp: isNaN(timestamp) ? 0 : timestamp,
+        timestamp,
         type: e.type,
-        category: e.category,
+        category: category,
         text: e.text,
-        body_log_summary: e.body_log_summary,
+        body_log_summary: e.body_log_summary || (lookupEvent ? `[${lookupEvent.eventId}] Type: ${lookupEvent.eventType}, Name: ${lookupEvent.eventName}, Data Type: ${lookupEvent.dataType}, Value: ${lookupEvent.value}, Category: ${lookupEvent.category}, Priority: ${lookupEvent.priority}, Level: ${lookupEvent.level} - ${lookupEvent.logSummary}` : ''),
         y: y,
-        color: color
+        color: color,
+        eventName: e.eventName || lookupEvent?.eventName,
+        eventType: e.eventType || lookupEvent?.eventType
       };
-    }).filter(d => d.timestamp !== 0).sort((a, b) => a.timestamp - b.timestamp);
+    }).filter(d => d.timestamp > 0).sort((a, b) => a.timestamp - b.timestamp);
   }, [device.events]);
+
+  // Process WiFi trends (Memoized with dual RSSI & Speed metrics)
+  const wifiChartData = useMemo(() => {
+    const list: Array<{
+      timestamp: number;
+      rssi: number;
+      speedKbps: number;
+      speedMbps: number;
+      speedFormatted: string;
+      raw?: string;
+    }> = [];
+
+    if (Array.isArray(device.wifiData) && device.wifiData.length > 0) {
+      device.wifiData.forEach(d => {
+        if (d && typeof d.rssi === 'number') {
+          list.push({
+            timestamp: d.timestamp,
+            rssi: d.rssi,
+            speedKbps: d.bandwidth || 0,
+            speedMbps: d.bandwidth ? Math.round((d.bandwidth / 1000) * 10) / 10 : 0,
+            speedFormatted: d.speedFormatted || (d.bandwidth ? `${d.bandwidth} Kbps` : ''),
+            raw: d.raw
+          });
+        }
+      });
+    }
+
+    // Check device.rcaOutcome?.wifiSamples or device.telemetry?.wifiSamples
+    const extraSamples = (device as any).rcaOutcome?.wifiSamples || (device as any).telemetry?.wifiSamples || [];
+    if (Array.isArray(extraSamples) && extraSamples.length > 0) {
+      extraSamples.forEach((w: any) => {
+        const ts = (w.time ? w.time * 1000 : (w.timestamp || 0));
+        if (ts > 0 && typeof w.rssi === 'number' && !list.some(item => Math.abs(item.timestamp - ts) < 2000)) {
+          list.push({
+            timestamp: ts,
+            rssi: w.rssi,
+            speedKbps: w.speedKbps || 0,
+            speedMbps: w.speedKbps ? Math.round((w.speedKbps / 1000) * 10) / 10 : 0,
+            speedFormatted: w.speed || (w.speedKbps ? `${w.speedKbps} Kbps` : ''),
+            raw: w.raw
+          });
+        }
+      });
+    }
+
+    // If still empty but we have latest_wifi_rssi and latest_wifi_speed with a timestamp
+    if (list.length === 0 && device.latest_wifi_rssi) {
+      const parsed = parseWifiRssiAndSpeed(device.latest_wifi_raw || device.latest_wifi_rssi);
+      if (parsed.rawRssiNum !== null) {
+        const ts = (device.lastSeenLog ? device.lastSeenLog * 1000 : Date.now());
+        list.push({
+          timestamp: ts,
+          rssi: parsed.rawRssiNum,
+          speedKbps: device.latest_wifi_speed_kbps || parsed.speedKbps || 0,
+          speedMbps: (device.latest_wifi_speed_kbps || parsed.speedKbps) ? Math.round(((device.latest_wifi_speed_kbps || parsed.speedKbps!) / 1000) * 10) / 10 : 0,
+          speedFormatted: device.latest_wifi_speed || parsed.speed || '',
+          raw: device.latest_wifi_raw
+        });
+      }
+    }
+
+    return list.sort((a, b) => a.timestamp - b.timestamp);
+  }, [device.wifiData, (device as any).rcaOutcome?.wifiSamples, device.latest_wifi_rssi, device.latest_wifi_speed, device.latest_wifi_raw, device.latest_wifi_speed_kbps, device.lastSeenLog]);
 
   // Compute boundaries for charts (Memoized)
   const bounds = useMemo(() => {
@@ -1495,40 +1728,40 @@ LIMIT 100`);
     const maxTimes: number[] = [];
 
     if (device.analysisStart && device.analysisEnd) {
-      minTimes.push(device.analysisStart * 1000);
-      maxTimes.push(device.analysisEnd * 1000);
+      const startMs = toEpochMs(device.analysisStart);
+      const endMs = toEpochMs(device.analysisEnd);
+      if (startMs > 0) minTimes.push(startMs);
+      if (endMs > 0) maxTimes.push(endMs);
     }
 
     if (fsrData.length > 0) {
-      if (fsrData[0].timestamp > 0) minTimes.push(fsrData[0].timestamp);
-      if (fsrData[fsrData.length - 1].timestamp > 0) maxTimes.push(fsrData[fsrData.length - 1].timestamp);
+      minTimes.push(fsrData[0].timestamp);
+      maxTimes.push(fsrData[fsrData.length - 1].timestamp);
     }
     if (vitalsData.length > 0) {
-      if (vitalsData[0].timestamp > 0) minTimes.push(vitalsData[0].timestamp);
-      if (vitalsData[vitalsData.length - 1].timestamp > 0) maxTimes.push(vitalsData[vitalsData.length - 1].timestamp);
+      minTimes.push(vitalsData[0].timestamp);
+      maxTimes.push(vitalsData[vitalsData.length - 1].timestamp);
     }
     if (eventData.length > 0) {
-      if (eventData[0].timestamp > 0) minTimes.push(eventData[0].timestamp);
-      if (eventData[eventData.length - 1].timestamp > 0) maxTimes.push(eventData[eventData.length - 1].timestamp);
+      minTimes.push(eventData[0].timestamp);
+      maxTimes.push(eventData[eventData.length - 1].timestamp);
+    }
+    if (wifiChartData.length > 0) {
+      minTimes.push(wifiChartData[0].timestamp);
+      maxTimes.push(wifiChartData[wifiChartData.length - 1].timestamp);
     }
 
-    const pairLogsArr = (device.telemetry?.pairLogs || device.deepDive?.pairLogs || []);
-    pairLogsArr.forEach((p: any) => {
-      const ts = new Date(p.CreatedAt || p.created_at || p.timestamp || p.time || 0).getTime();
-      if (!isNaN(ts) && ts > 0) {
-        minTimes.push(ts);
-        maxTimes.push(ts);
-      }
-    });
+    let minTime = minTimes.length > 0 ? Math.min(...minTimes) : Date.now() - 86400000;
+    let maxTime = maxTimes.length > 0 ? Math.max(...maxTimes) : Date.now();
 
-    const minTime = minTimes.length > 0 ? Math.min(...minTimes) : Date.now() - 86400000;
-    const maxTime = maxTimes.length > 0 ? Math.max(...maxTimes) : Date.now();
+    if (isNaN(minTime) || minTime <= 0) minTime = Date.now() - 86400000;
+    if (isNaN(maxTime) || maxTime <= 0 || maxTime <= minTime) maxTime = minTime + 86400000;
 
     return {
-      safeMinTime: isNaN(minTime) || minTime <= 0 ? Date.now() - 86400000 : minTime,
-      safeMaxTime: isNaN(maxTime) || maxTime <= 0 ? Date.now() : maxTime,
+      safeMinTime: minTime,
+      safeMaxTime: maxTime,
     };
-  }, [fsrData, vitalsData, eventData, device.analysisStart, device.analysisEnd, device.telemetry?.pairLogs, device.deepDive?.pairLogs]);
+  }, [fsrData, vitalsData, eventData, wifiChartData, device.analysisStart, device.analysisEnd]);
 
   const { safeMinTime, safeMaxTime } = bounds;
 
@@ -1554,14 +1787,8 @@ LIMIT 100`);
     return eventPreservingDownsample(eventData, 400);
   }, [eventData, logFidelityMode]);
 
-  // Process WiFi trends (Memoized)
-  const wifiData = useMemo(() => {
-    return (device.wifiData || []).map(d => ({
-      time: new Date(d.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }),
-      rssi: d.rssi,
-      bandwidth: d.bandwidth / 1000 // Mbps
-    }));
-  }, [device.wifiData]);
+  // Backward compatibility alias
+  const wifiData = wifiChartData;
 
   // Pre-compile anonymized context for the Gemini chatbot to preserve privacy (Memoized)
   const getAnonymizedContext = () => {
@@ -1581,11 +1808,19 @@ LIMIT 100`);
         sampleDropCount: device.sample_drop_count,
         sheetDisconnectCount: device.sheet_disconnect_count,
         latestWifiRssi: device.latest_wifi_rssi,
+        latestWifiSpeed: device.latest_wifi_speed,
+        latestWifiSpeedKbps: device.latest_wifi_speed_kbps,
         weakWifiCount: device.weak_wifi_count,
         wifiDisconnectCount: device.wifi_disconnect_count,
         latestUploadQueue: device.latest_upload_queue,
         latestOnlineStatus: device.latest_online_status,
       },
+      wifiDataSample: wifiChartData.slice(-35).map((w: any) => ({
+        timeOffsetMinutes: Math.round((w.timestamp - safeMinTime) / 60000),
+        rssi: w.rssi,
+        speedKbps: w.speedKbps,
+        speedFormatted: w.speedFormatted,
+      })),
       fsrDataSample: fsrData.slice(-35).map((d: any) => ({
         timeOffsetMinutes: Math.round((d.timestamp - safeMinTime) / 60000),
         avg: parseFloat(d.avg.toFixed(1)),
@@ -1771,8 +2006,173 @@ LIMIT 100`);
     return null;
   };
 
+  // Dynamic card calculations
+  const dynamicCardData = useMemo(() => {
+    // 1. Sheet Disconnection Events
+    let sheetDisconns: string | number = 'Insufficient data';
+    if (device.sheet_disconnect_count !== undefined && device.sheet_disconnect_count !== null) {
+      sheetDisconns = device.sheet_disconnect_count;
+    } else if (Array.isArray(device.events)) {
+      sheetDisconns = device.events.filter(e => e.category === 'SENSOR' && (e.text || '').toLowerCase().includes('disconnect')).length;
+    }
+
+    // 2. Wifi Speed
+    let wifiSpeed: string = 'Insufficient data';
+    if (device.latest_wifi_speed) {
+      wifiSpeed = device.latest_wifi_speed;
+    } else if (device.latest_wifi_speed_kbps !== undefined && device.latest_wifi_speed_kbps !== null && device.latest_wifi_speed_kbps > 0) {
+      wifiSpeed = `${device.latest_wifi_speed_kbps} Kbps`;
+    }
+
+    // 3. Wifi RSSI
+    const wifiRssi: string = device.latest_wifi_rssi || 'Insufficient data';
+
+    // 4. Online Status (Offline Events and Online Minutes/Hours)
+    let offlineEvents: string | number = 'Insufficient data';
+    let onlineSub: string | undefined = undefined;
+
+    if (Array.isArray(device.events)) {
+      offlineEvents = device.events.filter(e => {
+        const text = (e.text || '').toLowerCase();
+        const type = e.type || '';
+        return type === 'offline' || text.includes('offline') || (e.category === 'NETWORK' && text.includes('disconnected'));
+      }).length;
+
+      // Online events count
+      const onlineEventsCount = device.events.filter(e => {
+        const text = (e.text || '').toLowerCase();
+        const type = e.type || '';
+        return type === 'online' || text.includes('online') || (e.category === 'NETWORK' && text.includes('connected') && !text.includes('disconnected'));
+      }).length;
+
+      // 1 online event = 2 minutes online
+      const finalOnlineCount = (device.online_status_events !== undefined && device.online_status_events !== null)
+        ? device.online_status_events
+        : onlineEventsCount;
+      const onlineMinutes = finalOnlineCount * 2;
+      
+      if (onlineMinutes >= 60) {
+        const h = Math.floor(onlineMinutes / 60);
+        const m = onlineMinutes % 60;
+        onlineSub = `${onlineMinutes} min (${h}h ${m}m)`;
+      } else {
+        onlineSub = `${onlineMinutes} min`;
+      }
+    } else if (device.online_status_events !== undefined && device.online_status_events !== null) {
+      // Fallback if no events array but online_status_events exists
+      offlineEvents = 0;
+      const onlineMinutes = device.online_status_events * 2;
+      if (onlineMinutes >= 60) {
+        const h = Math.floor(onlineMinutes / 60);
+        const m = onlineMinutes % 60;
+        onlineSub = `${onlineMinutes} min (${h}h ${m}m)`;
+      } else {
+        onlineSub = `${onlineMinutes} min`;
+      }
+    }
+
+    // 5. File Stuck (upload queue event number and Queue Depth (range))
+    let queueRangeStr = 'N/A';
+    if (Array.isArray(device.events)) {
+      const depths = device.events
+        .map(e => {
+          const text = (e.text || '');
+          const m = text.match(/queue=(\d+)/i) || text.match(/queue_depth=(\d+)/i) || text.match(/depth=(\d+)/i);
+          return m ? parseInt(m[1], 10) : null;
+        })
+        .filter((v): v is number => v !== null && !isNaN(v));
+      if (depths.length > 0) {
+        const minQ = Math.min(...depths);
+        const maxQ = Math.max(...depths);
+        queueRangeStr = minQ === maxQ ? `${minQ}` : `${minQ} - ${maxQ}`;
+      } else if (device.latest_upload_queue) {
+        const num = parseInt(device.latest_upload_queue.replace(/[^\d]/g, ''), 10);
+        if (!isNaN(num)) queueRangeStr = `${num}`;
+      }
+    }
+    
+    let fileStuckVal: string | number = 'Insufficient data';
+    if (device.file_stuck_count !== undefined && device.file_stuck_count !== null) {
+      fileStuckVal = device.file_stuck_count;
+    } else if (Array.isArray(device.events)) {
+      fileStuckVal = device.events.filter(e => e.type === 'file_stuck' || (e.text || '').toLowerCase().includes('file stuck')).length;
+    }
+
+    const uploadQueueEventNumber = device.file_backlog_events ?? 0;
+
+    // 6. files received on server (measured by number of precompute logs)
+    let filesReceivedVal: string | number = 'Insufficient data';
+    let filesReceivedSub: string | undefined = undefined;
+    if (Array.isArray(device.events)) {
+      const precomputeLogs = device.events.filter(e => {
+        const text = (e.text || '').toLowerCase();
+        const type = (e.type || '').toLowerCase();
+        const eventName = (e.eventName || '').toLowerCase();
+        return type === 'precompute' || text.includes('precompute') || eventName.includes('precompute');
+      });
+      const count = precomputeLogs.length;
+      filesReceivedVal = `${count} logs`;
+      const mins = count * 2;
+      if (mins >= 60) {
+        const h = Math.floor(mins / 60);
+        const m = mins % 60;
+        filesReceivedSub = `${mins} min (${h}h ${m}m)`;
+      } else {
+        filesReceivedSub = `${mins} min`;
+      }
+    }
+
+    // 7. FSR range (min FSR - max FSR taken from FSR signal trend chart data)
+    let fsrRangeVal: string = 'Insufficient data';
+    const fsrPoints = fsrData.map(d => d.avg).filter((v): v is number => typeof v === 'number' && !isNaN(v));
+
+    if (fsrPoints.length > 0) {
+      const minFsr = Math.min(...fsrPoints);
+      const maxFsr = Math.max(...fsrPoints);
+      fsrRangeVal = `${Math.round(minFsr)} - ${Math.round(maxFsr)}`;
+    }
+
+    // 8. Vital counts (number of vitals with minutes/hours, if any one or both vital present, then its 30 sec)
+    let vitalsVal: string | number = 'Insufficient data';
+    let vitalsSub: string | undefined = undefined;
+
+    const validVitals = vitalsData.filter(d => d.hr > 0 || d.br > 0);
+    const userRecords = device.telemetry?.userRecords || device.deepDive?.userRecords || [];
+
+    if (userRecords.length > 0 || (device.telemetry && !device.telemetry.isLoading)) {
+      const vitalCount = validVitals.length;
+      vitalsVal = `${vitalCount} vitals`;
+      const mins = vitalCount * 0.5; // 30 sec per event = 0.5 min
+      if (mins >= 60) {
+        const h = Math.floor(mins / 60);
+        const m = Math.round(mins % 60);
+        vitalsSub = `${mins} min (${h}h ${m}m)`;
+      } else {
+        vitalsSub = `${mins} min`;
+      }
+    }
+
+    return {
+      sheetDisconns,
+      wifiSpeed,
+      wifiRssi,
+      offlineEvents,
+      onlineSub,
+      fileStuckVal,
+      uploadQueueEventNumber,
+      queueRangeStr,
+      filesReceivedVal,
+      filesReceivedSub,
+      fsrRangeVal,
+      vitalsVal,
+      vitalsSub
+    };
+  }, [device, fsrData, vitalsData]);
+
   return (
-    <div className="space-y-6 animate-in fade-in duration-500 relative">
+    <div className="flex flex-col xl:flex-row gap-6 items-start relative animate-in fade-in duration-500">
+      {/* Main Column */}
+      <div className="flex-1 min-w-0 space-y-6 w-full">
       {/* Non-blocking loading indicator at the very top */}
       {(device.telemetry?.isLoading || device.deepDive?.isLoading) && (
         <div className="absolute -top-12 left-0 right-0 h-1 overflow-hidden rounded-full bg-zinc-100">
@@ -1809,59 +2209,275 @@ LIMIT 100`);
               )}
             </div>
             <p className="text-xs text-zinc-500 font-medium">{device.facility || device.orgName || 'N/A'} • {device.orgName || 'N/A'}</p>
-            {(device.bed || device.model) && (
-              <div className="flex flex-wrap gap-2 mt-1.5">
-                {device.bed && (
-                  <span className="text-[10/pixel] text-[10px] bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 font-bold px-2 py-0.5 rounded-md">
-                    {device.ward ? `${device.ward} | ` : ''}Bed {device.bed}
-                  </span>
+            <div className="flex flex-wrap items-center gap-2 mt-1.5">
+              {device.bed && (
+                <span className="text-[10px] bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 font-bold px-2 py-0.5 rounded-md">
+                  {device.ward ? `${device.ward} | ` : ''}Bed {device.bed}
+                </span>
+              )}
+              {device.model && (
+                <span className="text-[10px] bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 font-bold px-2 py-0.5 rounded-md font-mono">
+                  Model: {device.model}
+                </span>
+              )}
+              <span 
+                className={cn(
+                  "text-[10px] font-bold px-2 py-0.5 rounded-md font-mono flex items-center gap-1.5 transition-colors",
+                  currentFwVersion 
+                    ? "bg-purple-500/10 text-purple-600 border border-purple-500/20" 
+                    : "bg-zinc-100 text-zinc-500 border border-zinc-200"
                 )}
-                {device.model && (
-                  <span className="text-[10/pixel] text-[10px] bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 font-bold px-2 py-0.5 rounded-md font-mono">
-                    Model: {device.model}
-                  </span>
+                title="Firmware version reported by GIT_TAG or ESP_VERSION telemetry in OpenObserve"
+              >
+                <Database size={10} className={currentFwVersion ? "text-purple-500" : "text-zinc-400"} />
+                {isLoadingFw ? (
+                  <span className="flex items-center gap-1">FW: <Loader2 size={10} className="animate-spin" /></span>
+                ) : (
+                  <span>FW: {currentFwVersion || 'N/A'}</span>
+                )}
+              </span>
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowSmartRcaModal(true)}
+            className="px-3 py-1.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-sm shadow-emerald-600/20 cursor-pointer transition-all hover:scale-[1.02] active:scale-[0.98]"
+            title="Launch Smart 3-Tier Issue Root Cause Analysis"
+          >
+            <Sparkles size={13} className="text-emerald-200" />
+            <span>Smart RCA</span>
+          </button>
+
+          {/* Export Analysis Excel Workbook / CSV */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowExportMenu(prev => !prev)}
+              className="px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-sm cursor-pointer transition-all hover:scale-[1.02] active:scale-[0.98]"
+              title="Export complete device analysis or fleet summary"
+            >
+              <FileSpreadsheet size={13} className="text-emerald-400" />
+              <span>Export Analysis</span>
+              <ChevronDown size={11} className="text-zinc-400 ml-0.5" />
+            </button>
+
+            {showExportMenu && (
+              <div className="absolute right-0 mt-1.5 w-64 bg-white border border-zinc-200 rounded-xl shadow-xl z-50 p-1 text-xs">
+                {/* Section 1: This Device */}
+                <div className="px-2.5 py-1 text-[10px] font-bold text-zinc-400 uppercase tracking-wider">This Device ({device.devicename})</div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExportMenu(false);
+                    const enriched: DeviceRecord = {
+                      ...device,
+                      fsrProperties: fsrProps,
+                      fwVersion: currentFwVersion || device.fwVersion
+                    };
+                    exportSingleDeviceToExcel(enriched, {
+                      analysisStart: analysisStart || device.analysisStart,
+                      analysisEnd: analysisEnd || device.analysisEnd,
+                      facilityName: device.facility || device.orgName
+                    });
+                  }}
+                  className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                >
+                  <FileSpreadsheet size={14} className="text-emerald-600 shrink-0" />
+                  <div>
+                    <div className="font-bold text-zinc-900">Excel Workbook (.xlsx)</div>
+                    <div className="text-[10px] text-zinc-400">Full telemetry tabs & timeline</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExportMenu(false);
+                    const enriched: DeviceRecord = {
+                      ...device,
+                      fsrProperties: fsrProps,
+                      fwVersion: currentFwVersion || device.fwVersion
+                    };
+                    exportSingleDeviceToCsv(enriched, {
+                      analysisStart: analysisStart || device.analysisStart,
+                      analysisEnd: analysisEnd || device.analysisEnd,
+                      facilityName: device.facility || device.orgName
+                    });
+                  }}
+                  className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                >
+                  <FileText size={14} className="text-emerald-600 shrink-0" />
+                  <div>
+                    <div className="font-bold text-zinc-900">CSV Document (.csv)</div>
+                    <div className="text-[10px] text-zinc-400">Inventory metrics overview</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExportMenu(false);
+                    const enriched: DeviceRecord = {
+                      ...device,
+                      fsrProperties: fsrProps,
+                      fwVersion: currentFwVersion || device.fwVersion
+                    };
+                    exportSingleDeviceToJson(enriched, {
+                      analysisStart: analysisStart || device.analysisStart,
+                      analysisEnd: analysisEnd || device.analysisEnd,
+                      facilityName: device.facility || device.orgName
+                    });
+                  }}
+                  className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                >
+                  <FileText size={14} className="text-emerald-600 shrink-0" />
+                  <div>
+                    <div className="font-bold text-zinc-900">JSON Document (.json)</div>
+                    <div className="text-[10px] text-zinc-400">Inventory metrics JSON</div>
+                  </div>
+                </button>
+
+                {/* Section 2: All Devices */}
+                {allDevices && allDevices.length > 1 && (
+                  <>
+                    <div className="border-t border-zinc-100 my-1"></div>
+                    <div className="px-2.5 py-1 text-[10px] font-bold text-zinc-400 uppercase tracking-wider">All Devices ({allDevices.length})</div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowExportMenu(false);
+                        exportAllDevicesToExcel(allDevices, {
+                          analysisStart: analysisStart || device.analysisStart,
+                          analysisEnd: analysisEnd || device.analysisEnd,
+                          facilityName: device.facility || device.orgName
+                        });
+                      }}
+                      className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                    >
+                      <FileSpreadsheet size={14} className="text-emerald-600 shrink-0" />
+                      <div>
+                        <div className="font-bold text-zinc-900">Excel Workbook (.xlsx)</div>
+                        <div className="text-[10px] text-zinc-400">Complete fleet telemetry workbook</div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowExportMenu(false);
+                        exportAllDevicesToCsv(allDevices, {
+                          analysisStart: analysisStart || device.analysisStart,
+                          analysisEnd: analysisEnd || device.analysisEnd,
+                          facilityName: device.facility || device.orgName
+                        });
+                      }}
+                      className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                    >
+                      <FileText size={14} className="text-emerald-600 shrink-0" />
+                      <div>
+                        <div className="font-bold text-zinc-900">CSV Document (.csv)</div>
+                        <div className="text-[10px] text-zinc-400">Complete fleet inventory & health</div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowExportMenu(false);
+                        exportAllDevicesToJson(allDevices, {
+                          analysisStart: analysisStart || device.analysisStart,
+                          analysisEnd: analysisEnd || device.analysisEnd,
+                          facilityName: device.facility || device.orgName
+                        });
+                      }}
+                      className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                    >
+                      <FileText size={14} className="text-emerald-600 shrink-0" />
+                      <div>
+                        <div className="font-bold text-zinc-900">JSON Document (.json)</div>
+                        <div className="text-[10px] text-zinc-400">Complete fleet inventory & health JSON</div>
+                      </div>
+                    </button>
+                  </>
                 )}
               </div>
             )}
           </div>
-        </div>
-        <div className="text-right">
-          <p className="text-[10px] uppercase tracking-widest text-zinc-400 mb-1">Last Seen</p>
-          <div className="flex items-center gap-2 justify-end text-sm font-bold text-zinc-600">
-            <Clock size={14} />
-            {device.lastSeenLog ? new Date(device.lastSeenLog * 1000).toLocaleString(undefined, { timeZone: 'UTC' }) + ' UTC' : 'Never'}
+
+          <div className="text-right pl-3 border-l border-zinc-200">
+            <p className="text-[10px] uppercase tracking-widest text-zinc-400 mb-0.5">Last Seen</p>
+            <div className="flex items-center gap-1.5 justify-end text-xs font-bold text-zinc-600">
+              <Clock size={12} />
+              {device.lastSeenLog ? new Date(device.lastSeenLog * 1000).toLocaleString(undefined, { timeZone: 'UTC' }) + ' UTC' : 'Never'}
+            </div>
           </div>
         </div>
       </div>
 
 
       {/* Technical Health Summary */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-7 gap-1.5">
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-1.5">
         {[
-          { label: 'Alerts', value: device.alert_count, icon: ShieldAlert, color: 'text-red-500' },
-          { label: 'Low Conf', value: device.low_confidence_count, icon: ShieldAlert, color: 'text-purple-500' },
-          { label: 'Low FSR', value: device.low_fsr_count, icon: Activity, color: 'text-yellow-500' },
-          { label: 'Occ. Events', value: device.occupancy_events, icon: Activity, color: 'text-emerald-500' },
-          { label: 'Sample Drops', value: device.sample_drop_count, icon: TrendingDown, color: 'text-amber-500' },
-          { label: 'Sheet Disconn.', value: device.sheet_disconnect_count, icon: LinkIcon, color: 'text-rose-500' },
-          { label: 'WiFi strength', value: device.latest_wifi_rssi || 'N/A', subValue: `${device.weak_wifi_count || 0} weak`, icon: Wifi, color: 'text-orange-500' },
-          { label: 'WiFi Disconn.', value: device.wifi_disconnect_count, icon: WifiOff, color: 'text-rose-600' },
-          { label: 'WiFi Retries', value: device.retry_events, icon: RotateCcw, color: 'text-indigo-500' },
-          { label: 'File Stuck', value: device.file_stuck_count, icon: Database, color: 'text-blue-700' },
-          { label: 'Online Status', value: device.latest_online_status || 'N/A', subValue: device.last_online_status_time ? new Date(device.last_online_status_time * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }) + ' UTC' : undefined, icon: Globe, color: 'text-emerald-600' },
-          { label: 'Online Events', value: device.online_status_events, icon: Activity, color: 'text-emerald-400' },
-          { label: 'Backlog Events', value: device.file_backlog_events, icon: Database, color: 'text-blue-500' },
-          { label: 'Queue Depth', value: device.latest_upload_queue || '0', icon: TrendingUp, color: 'text-blue-600' },
+          { 
+            label: 'Sheet Disconnections', 
+            value: dynamicCardData.sheetDisconns, 
+            icon: LinkIcon, 
+            color: 'text-rose-500' 
+          },
+          { 
+            label: 'WiFi Speed', 
+            value: dynamicCardData.wifiSpeed, 
+            icon: Gauge, 
+            color: 'text-cyan-600' 
+          },
+          { 
+            label: 'WiFi RSSI', 
+            value: dynamicCardData.wifiRssi, 
+            icon: Wifi, 
+            color: 'text-orange-500' 
+          },
+          { 
+            label: 'Online Status', 
+            value: typeof dynamicCardData.offlineEvents === 'number' ? `${dynamicCardData.offlineEvents} offline` : dynamicCardData.offlineEvents, 
+            subValue: dynamicCardData.onlineSub ? `Online: ${dynamicCardData.onlineSub}` : undefined,
+            icon: Activity, 
+            color: 'text-emerald-500' 
+          },
+          { 
+            label: 'File Stuck', 
+            value: dynamicCardData.fileStuckVal, 
+            subValue: dynamicCardData.fileStuckVal !== 'Insufficient data' ? `Backlog: ${dynamicCardData.uploadQueueEventNumber} • Queue: ${dynamicCardData.queueRangeStr}` : undefined, 
+            icon: Database, 
+            color: 'text-blue-700' 
+          },
+          { 
+            label: 'Files Received', 
+            value: dynamicCardData.filesReceivedVal, 
+            subValue: dynamicCardData.filesReceivedSub, 
+            icon: CheckCircle, 
+            color: 'text-indigo-600' 
+          },
+          { 
+            label: 'FSR Range', 
+            value: dynamicCardData.fsrRangeVal, 
+            icon: Activity, 
+            color: 'text-yellow-500' 
+          },
+          { 
+            label: 'Vital Counts', 
+            value: dynamicCardData.vitalsVal, 
+            subValue: dynamicCardData.vitalsSub, 
+            icon: Heart, 
+            color: 'text-red-500' 
+          },
         ].map((stat, i) => (
           <div key={i} className="bg-white hover:bg-zinc-50 border border-zinc-100 p-2 rounded-xl flex flex-col justify-between min-w-0 transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
             <div className="flex items-center gap-1 min-w-0 mb-1">
               <stat.icon size={11} className={cn(stat.color, "shrink-0")} />
               <span className="text-[9px] font-bold uppercase tracking-wider text-zinc-400 truncate leading-none">{stat.label}</span>
             </div>
-            <div className="flex items-baseline justify-between gap-1 leading-none">
+            <div className="flex flex-col justify-between leading-none mt-1">
               <span className="text-sm font-black text-zinc-800 tracking-tight">{stat.value}</span>
               {stat.subValue && (
-                <span className="text-[8px] text-zinc-400 font-medium truncate leading-none max-w-[55%]">
+                <span className="text-[8.5px] text-zinc-400 font-medium leading-normal mt-0.5" title={stat.subValue}>
                   {stat.subValue}
                 </span>
               )}
@@ -1871,24 +2487,26 @@ LIMIT 100`);
       </div>
 
       {/* Pairing Status Timeline - Restored */}
-      {(device.telemetry?.isLoading || device.deepDive?.isLoading) ? (
-        <div className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
-          <h4 className="text-xs font-black uppercase tracking-widest text-zinc-400 mb-6 flex items-center gap-2">
-            <LinkIcon size={14} className="text-emerald-500" />
-            Pairing Status Timeline
-          </h4>
-          <PairingStatusSkeleton />
-        </div>
-      ) : (
-        <PairingStatusTimeline
-          pairLogs={device.telemetry?.pairLogs || device.deepDive?.pairLogs || []}
-          safeMinTime={safeMinTime}
-          safeMaxTime={safeMaxTime}
-        />
-      )}
+      <div id="pairing-timeline">
+        {(device.telemetry?.isLoading || device.deepDive?.isLoading) ? (
+          <div className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
+            <h4 className="text-xs font-black uppercase tracking-widest text-zinc-400 mb-6 flex items-center gap-2">
+              <LinkIcon size={14} className="text-emerald-500" />
+              Pairing Status Timeline
+            </h4>
+            <PairingStatusSkeleton />
+          </div>
+        ) : (
+          <PairingStatusTimeline
+            pairLogs={device.telemetry?.pairLogs || device.deepDive?.pairLogs || []}
+            safeMinTime={safeMinTime}
+            safeMaxTime={safeMaxTime}
+          />
+        )}
+      </div>
 
       {/* Warnings Timeline - Match Reference Image */}
-      <div className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm overflow-hidden">
+      <div id="pipeline-health" className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 mb-6 pb-3 border-b border-zinc-100">
           <h4 className="text-sm font-black uppercase tracking-widest text-zinc-900 flex items-center gap-2 shrink-0">
             <AlertTriangle size={18} className="text-emerald-500" />
@@ -1900,30 +2518,16 @@ LIMIT 100`);
             <div className="flex items-center gap-1 bg-zinc-100/90 p-1 rounded-xl border border-zinc-200/90 text-xs">
               <button
                 type="button"
-                onClick={() => setLogFidelityMode('peak_preserved')}
+                onClick={() => setLogFidelityMode('scale_downed')}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
-                  logFidelityMode === 'peak_preserved'
+                  logFidelityMode === 'scale_downed'
                     ? 'bg-emerald-600 text-white shadow-xs'
                     : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-200/60'
                 }`}
-                title="Peak-Preserved Min/Max: Extracts local peaks & drops (0% spike loss) at 60 FPS"
+                title="Scale downed Min/Max: Extracts local peaks & drops (0% spike loss) at 60 FPS"
               >
                 <Zap size={12} />
-                <span>Peak-Preserved</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setLogFidelityMode('high_detail')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
-                  logFidelityMode === 'high_detail'
-                    ? 'bg-emerald-600 text-white shadow-xs'
-                    : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-200/60'
-                }`}
-                title="High Precision: ~3,500 points density for fine-grained inspection"
-              >
-                <Activity size={12} />
-                <span>High Precision</span>
+                <span>Scale downed</span>
               </button>
 
               <button
@@ -1931,55 +2535,14 @@ LIMIT 100`);
                 onClick={() => setLogFidelityMode('raw')}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
                   logFidelityMode === 'raw'
-                    ? 'bg-amber-500 text-zinc-950 font-black shadow-xs'
+                    ? 'bg-emerald-600 text-white shadow-xs'
                     : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-200/60'
                 }`}
-                title="100% Raw Stream: Unscaled telemetry log points"
+                title="Raw Full Resolution: Renders 100% of the ingested event log stream chronologically"
               >
-                <Database size={12} />
+                <Clock size={12} />
                 <span>Raw Stream</span>
               </button>
-
-              {/* Info Icon with hover popover */}
-              <div className="relative group ml-0.5 pr-1">
-                <button
-                  type="button"
-                  className="p-1 text-zinc-400 hover:text-emerald-600 rounded-full hover:bg-zinc-200/80 transition-colors flex items-center justify-center"
-                  aria-label="Resolution details"
-                >
-                  <Info size={14} />
-                </button>
-                <div className="absolute right-0 top-full mt-2 w-72 bg-zinc-900 text-white text-[11px] p-3 rounded-xl shadow-xl border border-zinc-800 opacity-0 group-hover:opacity-100 transition-all pointer-events-none z-50 leading-relaxed">
-                  <div className="font-bold text-emerald-400 mb-1 flex items-center gap-1">
-                    <Zap size={12} /> Log Stream Resolution
-                  </div>
-                  {logFidelityMode === 'peak_preserved' && (
-                    <span><strong>⚡ Peak-Preserved:</strong> Smart Min-Max bucketing extracts local peaks & drops so no spikes or alert flags are missed while staying silky smooth at 60 FPS.</span>
-                  )}
-                  {logFidelityMode === 'high_detail' && (
-                    <span><strong>🔍 High Precision:</strong> Higher point density (~3,500 points per signal) for fine-grained waveform inspection.</span>
-                  )}
-                  {logFidelityMode === 'raw' && (
-                    <span><strong>🔥 100% Raw Stream:</strong> Renders 100% of all raw unscaled telemetry log points directly.</span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Legend Items */}
-            <div className="flex items-center gap-x-3 gap-y-1">
-              <div className="flex items-center gap-1.5">
-                <div className="w-2.5 h-2.5 rounded-full bg-[#ef4444]" />
-                <span className="text-[10px] font-black uppercase tracking-widest text-zinc-400">Issues/Alerts</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-2.5 h-2.5 rounded-full bg-[#10b981]" />
-                <span className="text-[10px] font-black uppercase tracking-widest text-zinc-400">Compute</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-2.5 h-2.5 rounded-full bg-[#3b82f6]" />
-                <span className="text-[10px] font-black uppercase tracking-widest text-zinc-400">Activity</span>
-              </div>
             </div>
           </div>
         </div>
@@ -2005,17 +2568,18 @@ LIMIT 100`);
                 <YAxis 
                   type="number" 
                   dataKey="y" 
-                  domain={[0.5, 9.5]} 
-                  ticks={[1, 2, 3, 4, 5, 6, 7, 8, 9]}
+                  domain={[0.5, 10.5]} 
+                  ticks={[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}
                   tickFormatter={(val) => {
-                    if (val === 9) return 'ALERT';
-                    if (val === 8) return 'Monitoring';
-                    if (val === 7) return 'Post-Comp';
-                    if (val === 6) return 'Compute';
-                    if (val === 5) return 'Pre-Comp';
-                    if (val === 4) return 'Upload';
-                    if (val === 3) return 'Network';
-                    if (val === 2) return 'Storage';
+                    if (val === 10) return 'ALERT';
+                    if (val === 9) return 'Monitoring';
+                    if (val === 8) return 'Post-Comp';
+                    if (val === 7) return 'Compute';
+                    if (val === 6) return 'Pre-Comp';
+                    if (val === 5) return 'Upload';
+                    if (val === 4) return 'Network';
+                    if (val === 3) return 'Storage';
+                    if (val === 2) return 'FW Diagnostics';
                     if (val === 1) return 'Sensor';
                     return '';
                   }}
@@ -2039,51 +2603,18 @@ LIMIT 100`);
         )}
       </div>
 
-      {/* Vital Trends Chart */}
-      <div className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
-        <h4 className="text-xs font-black uppercase tracking-widest text-zinc-400 mb-6 flex items-center gap-2">
-          <Heart size={14} className="text-rose-500" />
-          Vitals (HR & BR)
-        </h4>
-        <div className="h-48">
-          {device.isLoadingLogs || device.telemetry?.isLoading || device.deepDive?.isLoading ? (
-            <VitalsChartSkeleton />
-          ) : downsampledVitalsDataForChart.length === 0 ? (
-            <div className="h-full bg-zinc-50/50 rounded-xl border border-dashed border-zinc-200 flex flex-col items-center justify-center text-zinc-400 text-xs font-medium gap-1.5">
-              <Heart size={20} className="text-zinc-300" />
-              <span>No vitals telemetry data recorded in this period.</span>
-            </div>
-          ) : (
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={downsampledVitalsDataForChart} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f5f5f5" />
-                <XAxis 
-                  dataKey="timestamp" 
-                  type="number" 
-                  domain={[safeMinTime, safeMaxTime]} 
-                  tick={{fontSize: 9, fill: '#999'}}
-                  tickFormatter={(ts) => new Date(ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }) + ' UTC'}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <YAxis yAxisId="hr" axisLine={false} tickLine={false} tick={{fontSize: 9, fill: '#f43f5e'}} domain={[0, 220]} width={35} />
-                <YAxis yAxisId="br" orientation="right" axisLine={false} tickLine={false} tick={{fontSize: 9, fill: '#3b82f6'}} domain={[0, 60]} width={35} />
-                <Tooltip content={<CustomTooltip />} />
-                <Line yAxisId="hr" name="HR" dataKey="hr" stroke="#f43f5e" strokeWidth={0} dot={{ r: 1.5, fill: '#f43f5e' }} activeDot={{ r: 4 }} isAnimationActive={false} />
-                <Line yAxisId="br" name="BR" dataKey="br" stroke="#3b82f6" strokeWidth={0} dot={{ r: 1.5, fill: '#3b82f6' }} activeDot={{ r: 4 }} isAnimationActive={false} />
-              </LineChart>
-            </ResponsiveContainer>
-          )}
-        </div>
-      </div>
-
       {/* FSR Signal Chart - Main Focus */}
-      <div className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
+      <div id="fsr-signal" className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
         <div className="flex items-center justify-between mb-6">
           <h4 className="text-xs font-black uppercase tracking-widest text-zinc-400 flex items-center gap-2">
             <Activity size={14} className="text-amber-500" />
             FSR Signal Trend
           </h4>
+          {(device.fsrSource || (downsampledFsrDataForChart.length > 0 ? 'OpenObserve' : null)) && (
+            <span className="text-[10px] font-medium text-zinc-400 bg-zinc-50 border border-zinc-100 px-2 py-0.5 rounded">
+              Source: {device.fsrSource || 'OpenObserve'}
+            </span>
+          )}
         </div>
         <div className="h-64">
           {device.isLoadingLogs || device.isLoadingMeta || device.fsrData === undefined ? (
@@ -2180,14 +2711,494 @@ LIMIT 100`);
         </div>
       </div>
 
-      {/* Deeper Deep Dive for Authorized Users (dhruvpatel@dozee.io) */}
-      <DeeperDeepDive device={device} />
-
       {/* FSR Configuration Form - REQUIRED */}
-      <FSRConfigForm initialProps={fsrProps} device={device} onPropsChange={setFsrProps} />
+      <div id="fsr-config">
+        <FSRConfigForm 
+          initialProps={fsrProps} 
+          device={device} 
+          onPropsChange={setFsrProps} 
+          onSavedProps={(newProps) => {
+            setFsrProps(newProps);
+            if (onUpdateDevice) {
+              const lowerThreshold = newProps.FsrBaseline - newProps.FsrThreshold;
+              const updatedFsrData = (device.fsrData || []).map((d: any) => {
+                const val = d.FsrValue !== undefined ? d.FsrValue : (d.fsr ?? d.values?.[0]);
+                const isLow = val < lowerThreshold;
+                return {
+                  ...d,
+                  isLowFsr: isLow,
+                  occupiedFsrValue: isLow ? null : val
+                };
+              });
+              onUpdateDevice({
+                ...device,
+                fsrProperties: newProps,
+                fsrData: updatedFsrData
+              });
+            }
+          }}
+        />
+      </div>
+
+
+
+
+
+      {/* Vital Trends Chart */}
+      <div id="vitals-trends" className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
+        <div className="flex items-center justify-between mb-6">
+          <h4 className="text-xs font-black uppercase tracking-widest text-zinc-400 flex items-center gap-2">
+            <Heart size={14} className="text-rose-500" />
+            Vitals (HR & BR)
+          </h4>
+          {(device.vitalsSource || device.telemetry?.vitalsSource || (downsampledVitalsDataForChart.length > 0 ? 'OpenObserve' : null)) && (
+            <span className="text-[10px] font-medium text-zinc-400 bg-zinc-50 border border-zinc-100 px-2 py-0.5 rounded">
+              Source: {device.vitalsSource || device.telemetry?.vitalsSource || 'OpenObserve'}
+            </span>
+          )}
+        </div>
+        <div className="h-48">
+          {device.isLoadingLogs || device.telemetry?.isLoading || device.deepDive?.isLoading ? (
+            <VitalsChartSkeleton />
+          ) : downsampledVitalsDataForChart.length === 0 ? (
+            <div className="h-full bg-zinc-50/50 rounded-xl border border-dashed border-zinc-200 flex flex-col items-center justify-center text-zinc-400 text-xs font-medium gap-1.5">
+              <Heart size={20} className="text-zinc-300" />
+              <span>No vitals telemetry data recorded in this period.</span>
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={downsampledVitalsDataForChart} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f5f5f5" />
+                <XAxis 
+                  dataKey="timestamp" 
+                  type="number" 
+                  domain={[safeMinTime, safeMaxTime]} 
+                  tick={{fontSize: 9, fill: '#999'}}
+                  tickFormatter={(ts) => new Date(ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }) + ' UTC'}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis yAxisId="hr" axisLine={false} tickLine={false} tick={{fontSize: 9, fill: '#f43f5e'}} domain={[0, 220]} width={35} />
+                <YAxis yAxisId="br" orientation="right" axisLine={false} tickLine={false} tick={{fontSize: 9, fill: '#3b82f6'}} domain={[0, 60]} width={35} />
+                <Tooltip content={<CustomTooltip />} />
+                <Line yAxisId="hr" name="HR" dataKey="hr" stroke="#f43f5e" strokeWidth={0} dot={{ r: 1.5, fill: '#f43f5e' }} activeDot={{ r: 4 }} isAnimationActive={false} />
+                <Line yAxisId="br" name="BR" dataKey="br" stroke="#3b82f6" strokeWidth={0} dot={{ r: 1.5, fill: '#3b82f6' }} activeDot={{ r: 4 }} isAnimationActive={false} />
+              </LineChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </div>
+
+      {/* WiFi Telemetry (RSSI & Speed) Chart */}
+      <div id="wifi-telemetry" className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-6">
+          <div className="flex items-center gap-3">
+            <h4 className="text-xs font-black uppercase tracking-widest text-zinc-400 flex items-center gap-2">
+              <Wifi size={14} className="text-cyan-500" />
+              WiFi Telemetry (RSSI & Speed)
+            </h4>
+            {wifiChartData.length > 0 && (
+              <span className="text-[10px] font-semibold text-zinc-500 bg-zinc-100 px-2 py-0.5 rounded-full">
+                {wifiChartData.length} sample{wifiChartData.length === 1 ? '' : 's'}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-4 text-xs font-medium">
+            <div className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-orange-500 inline-block" />
+              <span className="text-zinc-600 font-semibold">RSSI (dBm)</span>
+              {device.latest_wifi_rssi && (
+                <span className="text-zinc-400 font-normal">[{device.latest_wifi_rssi}]</span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-cyan-500 inline-block" />
+              <span className="text-zinc-600 font-semibold">Speed</span>
+              {device.latest_wifi_speed && (
+                <span className="text-zinc-400 font-normal">[{device.latest_wifi_speed}]</span>
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="h-56">
+          {wifiChartData.length === 0 ? (
+            <div className="h-full bg-zinc-50/50 rounded-xl border border-dashed border-zinc-200 flex flex-col items-center justify-center text-zinc-400 text-xs font-medium gap-1.5 p-4 text-center">
+              <Wifi size={24} className="text-zinc-300" />
+              <span>No WiFi signal (RSSI) or speed telemetry recorded in this period.</span>
+              <span className="text-[10px] text-zinc-400 font-mono">Telemetry event: WIFI_RSSI ("-RSSI,Speed")</span>
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={wifiChartData} margin={{ top: 10, right: 15, left: -15, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f5f5f5" />
+                <XAxis 
+                  dataKey="timestamp" 
+                  type="number" 
+                  domain={[safeMinTime, safeMaxTime]} 
+                  tick={{fontSize: 9, fill: '#999'}}
+                  tickFormatter={(ts) => new Date(ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }) + ' UTC'}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis 
+                  yAxisId="rssi" 
+                  axisLine={false} 
+                  tickLine={false} 
+                  tick={{fontSize: 9, fill: '#f97316'}} 
+                  domain={[-100, -20]} 
+                  unit=" dBm"
+                  width={55} 
+                />
+                <YAxis 
+                  yAxisId="speed" 
+                  orientation="right" 
+                  axisLine={false} 
+                  tickLine={false} 
+                  tick={{fontSize: 9, fill: '#06b6d4'}} 
+                  domain={[0, 'auto']} 
+                  unit=" Kbps"
+                  width={60} 
+                />
+                <ReferenceLine 
+                  yAxisId="rssi" 
+                  y={-80} 
+                  stroke="#ef4444" 
+                  strokeDasharray="4 4" 
+                  strokeWidth={1.5}
+                  label={{ 
+                    value: 'Weak Signal (-80 dBm)', 
+                    position: 'insideBottomLeft', 
+                    fill: '#ef4444', 
+                    fontSize: 9,
+                    fontWeight: 600
+                  }} 
+                />
+                <Tooltip 
+                  content={({ active, payload }) => {
+                    if (active && payload && payload.length) {
+                      const data = payload[0].payload;
+                      return (
+                        <div className="bg-white p-3 rounded-xl border border-zinc-200 shadow-xl text-xs space-y-1.5">
+                          <p className="font-semibold text-zinc-800">
+                            {new Date(data.timestamp).toLocaleString(undefined, { timeZone: 'UTC' })} UTC
+                          </p>
+                          <div className="flex items-center justify-between gap-4 text-orange-600">
+                            <span>RSSI:</span>
+                            <span className="font-bold">{data.rssi} dBm {data.rssi <= -80 ? '(Weak)' : '(Good)'}</span>
+                          </div>
+                          <div className="flex items-center justify-between gap-4 text-cyan-600">
+                            <span>WiFi Speed:</span>
+                            <span className="font-bold">{data.speedFormatted || `${data.speedKbps} Kbps`}</span>
+                          </div>
+                          {data.speedMbps > 0 && (
+                            <div className="flex items-center justify-between gap-4 text-zinc-400 text-[10px]">
+                              <span>Mbps equiv:</span>
+                              <span>{data.speedMbps} Mbps</span>
+                            </div>
+                          )}
+                          {data.raw && (
+                            <div className="text-[9px] text-zinc-400 pt-1 border-t border-zinc-100 font-mono">
+                              Raw: {data.raw}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+                    return null;
+                  }} 
+                />
+                <Line 
+                  yAxisId="rssi" 
+                  name="RSSI (dBm)" 
+                  dataKey="rssi" 
+                  stroke="#f97316" 
+                  strokeWidth={2} 
+                  dot={{ r: 3, fill: '#f97316' }} 
+                  activeDot={{ r: 5 }} 
+                  isAnimationActive={false} 
+                />
+                <Line 
+                  yAxisId="speed" 
+                  name="WiFi Speed (Kbps)" 
+                  dataKey="speedKbps" 
+                  stroke="#06b6d4" 
+                  strokeWidth={2} 
+                  dot={{ r: 3, fill: '#06b6d4' }} 
+                  activeDot={{ r: 5 }} 
+                  isAnimationActive={false} 
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </div>
+
+
+      {/* 🤖 Systematic Deterministic Diagnostic Board */}
+      {device.report && (
+        <div id="diagnostic-pipeline" className="bg-gradient-to-br from-zinc-900 via-zinc-900 to-zinc-950 text-zinc-100 p-6 rounded-2xl border border-zinc-800 shadow-xl space-y-6">
+          {/* Header */}
+          <div className="flex flex-col md:flex-row items-start md:items-center justify-between border-b border-zinc-800 pb-4 gap-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 bg-emerald-500/10 text-emerald-400 rounded-xl border border-emerald-500/20">
+                <Sparkles size={20} className="animate-pulse" />
+              </div>
+              <div>
+                <h4 className="text-sm font-black uppercase tracking-widest text-white flex items-center gap-2">
+                  Systematic Diagnostic Pipeline Audit
+                </h4>
+                <p className="text-xs text-zinc-400 font-medium mt-0.5">
+                  12-stage sequential deterministic root-cause investigation
+                </p>
+              </div>
+            </div>
+            
+            <div className="flex items-center gap-2 flex-wrap">
+              {device.analysisResult?.earliestFailure?.stage && device.analysisResult.earliestFailure.stage !== 'NONE' && (
+                <div className="flex items-center gap-1.5 px-3 py-1 bg-red-500/10 border border-red-500/20 text-red-400 rounded-full text-[10px] font-black uppercase tracking-wider">
+                  <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+                  Earliest Failure: {device.analysisResult.earliestFailure.stage}
+                </div>
+              )}
+              {device.primaryStatus && (
+                <span className={cn(
+                  "px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider border",
+                  device.primaryStatus === 'HEALTHY' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' :
+                  device.primaryStatus === 'WARNING' || device.primaryStatus === 'DEGRADED' ? 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20' :
+                  'bg-red-500/10 text-red-400 border-red-500/20'
+                )}>
+                  {device.primaryStatus}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* 12-Stage Visual Sequential Pipeline Track */}
+          <div className="space-y-3">
+            <h5 className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Sequential Ingestion & Diagnostics Pipeline</h5>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 lg:grid-cols-12 gap-2 text-center">
+              {(() => {
+                const stages = [
+                  { key: 'SHEET', label: '1. Sheet', res: device.analysisResult?.deviceSide?.sheet },
+                  { key: 'POD', label: '2. Pod', res: { state: device.analysisResult?.deviceSide?.restarts?.state === 'EXCESSIVE' ? 'CRITICAL' : 'HEALTHY' } },
+                  { key: 'STORAGE', label: '3. Storage', res: device.analysisResult?.deviceSide?.storage },
+                  { key: 'WIFI', label: '4. WiFi', res: device.analysisResult?.connectivity?.wifi },
+                  { key: 'UPLOAD', label: '5. Upload', res: device.analysisResult?.connectivity?.upload },
+                  { key: 'DAQ', label: '6. DAQ', res: device.analysisResult?.pipeline?.daq },
+                  { key: 'PRECOMPUTE', label: '7. Pre-Comp', res: device.analysisResult?.pipeline?.precompute },
+                  { key: 'COMPUTE', label: '8. Compute', res: device.analysisResult?.pipeline?.computeworker },
+                  { key: 'POSTCOMPUTE', label: '9. Post-Comp', res: device.analysisResult?.pipeline?.postcompute },
+                  { key: 'XDB', label: '10. xDB', res: device.analysisResult?.pipeline?.xdb },
+                  { key: 'VITALSINT', label: '11. Vitals Int', res: device.analysisResult?.pipeline?.vitalsint },
+                  { key: 'OUTPUT', label: '12. Output', res: device.analysisResult?.outputs?.dashboardOutput || { state: 'HEALTHY' } },
+                ];
+
+                const earliestFailureStage = (device.analysisResult?.earliestFailure?.stage || '').toUpperCase();
+
+                return stages.map((stg) => {
+                  const state = stg.res?.state || 'HEALTHY';
+                  const isEarliest = earliestFailureStage === stg.key;
+
+                  let colorClass = 'bg-emerald-500 text-emerald-950 border-emerald-400/30';
+                  let bgClass = 'bg-emerald-500/10 border-emerald-500/20';
+                  if (state === 'CRITICAL' || state === 'ERROR' || state === 'DISCONNECTED') {
+                    colorClass = 'bg-red-500 text-red-950 border-red-400/30';
+                    bgClass = 'bg-red-500/10 border-red-500/20';
+                  } else if (state === 'WARNING' || state === 'DEGRADED' || state === 'LOW') {
+                    colorClass = 'bg-yellow-500 text-yellow-950 border-yellow-400/30';
+                    bgClass = 'bg-yellow-500/10 border-yellow-500/20';
+                  } else if (state === 'UNKNOWN') {
+                    colorClass = 'bg-zinc-600 text-zinc-100 border-zinc-500/30';
+                    bgClass = 'bg-zinc-800/20 border-zinc-800';
+                  }
+
+                  return (
+                    <div 
+                      key={stg.key} 
+                      className={cn(
+                        "relative flex flex-col justify-between p-2.5 rounded-xl border text-center transition-all duration-300",
+                        isEarliest ? "ring-2 ring-red-500/60 ring-offset-2 ring-offset-zinc-950 scale-[1.03] border-red-500 bg-red-500/10 shadow-[0_0_15px_rgba(239,68,68,0.25)]" : bgClass
+                      )}
+                    >
+                      {isEarliest && (
+                        <div className="absolute -top-1.5 -right-1.5 bg-red-500 text-white text-[8px] font-extrabold px-1.5 py-0.5 rounded-full uppercase tracking-wider animate-bounce">
+                          ROOT
+                        </div>
+                      )}
+                      <span className="text-[10px] font-bold text-zinc-400 block truncate">{stg.label}</span>
+                      <div className="mt-1.5 flex items-center justify-center">
+                        <span className={cn("w-3.5 h-3.5 rounded-full flex items-center justify-center text-[8px] font-black border", colorClass)}>
+                          ✓
+                        </span>
+                      </div>
+                      <span className="text-[9px] font-extrabold tracking-wider mt-1 uppercase block truncate text-zinc-300 font-mono">
+                        {state}
+                      </span>
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          </div>
+
+          {/* Main Content Grid: Investigation Metrics + Dynamic Action Guidance */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* Column 1: Device-Side & Telemetry Audits */}
+            <div className="bg-zinc-900/40 p-4 rounded-xl border border-zinc-800/60 space-y-3">
+              <h5 className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 border-b border-zinc-800 pb-1.5">
+                📟 Physical & System Vitals
+              </h5>
+              <div className="space-y-2.5 text-xs">
+                {/* Sheet */}
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Sheet Connection</span>
+                  <span className={cn(
+                    "px-2 py-0.5 rounded text-[10px] font-extrabold uppercase",
+                    device.analysisResult?.deviceSide?.sheet?.state === 'CONNECTED' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/10 text-red-400'
+                  )}>
+                    {device.analysisResult?.deviceSide?.sheet?.state || 'CONNECTED'}
+                  </span>
+                </div>
+                {/* FSR */}
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">FSR Avg Pressure</span>
+                  <span className="text-zinc-200 font-mono">
+                    {device.analysisResult?.deviceSide?.fsr?.average ? `${Math.round(device.analysisResult.deviceSide.fsr.average)} / 1024` : 'Healthy'}
+                  </span>
+                </div>
+                {/* Storage */}
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Local Storage State</span>
+                  <span className={cn(
+                    "px-2 py-0.5 rounded text-[10px] font-extrabold uppercase",
+                    device.analysisResult?.deviceSide?.storage?.state === 'HEALTHY' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-yellow-500/10 text-yellow-400'
+                  )}>
+                    {device.analysisResult?.deviceSide?.storage?.state || 'HEALTHY'}
+                  </span>
+                </div>
+                {/* Restarts */}
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Boot & Restarts</span>
+                  <span className={cn(
+                    "font-mono px-1.5 py-0.5 rounded text-[10px] font-extrabold",
+                    (device.analysisResult?.deviceSide?.restarts?.count || 0) > 5 ? 'bg-red-500/10 text-red-400' : 'text-zinc-300'
+                  )}>
+                    {device.analysisResult?.deviceSide?.restarts?.count || 0} reboots
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Column 2: Connectivity & Ingestion Metrics */}
+            <div className="bg-zinc-900/40 p-4 rounded-xl border border-zinc-800/60 space-y-3">
+              <h5 className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 border-b border-zinc-800 pb-1.5">
+                📡 Connectivity & Ingestion
+              </h5>
+              <div className="space-y-2.5 text-xs">
+                {/* WiFi */}
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">WiFi Signal Quality</span>
+                  <span className="text-zinc-200 font-mono">
+                    {device.analysisResult?.connectivity?.wifi?.avgRssi ? `${device.analysisResult.connectivity.wifi.avgRssi} dBm` : 'Stable'}
+                  </span>
+                </div>
+                {/* Upload Queue */}
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Upload Queue backlog</span>
+                  <span className={cn(
+                    "font-mono px-1.5 py-0.5 rounded text-[10px] font-bold",
+                    (device.analysisResult?.connectivity?.upload?.queueLength || 0) > 10 ? 'bg-yellow-500/10 text-yellow-400' : 'text-zinc-300'
+                  )}>
+                    {device.analysisResult?.connectivity?.upload?.queueLength || 0} pkts
+                  </span>
+                </div>
+                {/* DAQ delay */}
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">DAQ Ingest Delay</span>
+                  <span className="text-zinc-200 font-mono">
+                    {device.analysisResult?.pipeline?.daq?.delaySeconds !== undefined ? `${device.analysisResult.pipeline.daq.delaySeconds}s` : '0s'}
+                  </span>
+                </div>
+                {/* ComputeWorker */}
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Compute Threads</span>
+                  <span className={cn(
+                    "px-2 py-0.5 rounded text-[10px] font-extrabold uppercase",
+                    device.analysisResult?.pipeline?.computeworker?.state === 'HEALTHY' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/10 text-red-400'
+                  )}>
+                    {device.analysisResult?.pipeline?.computeworker?.state || 'HEALTHY'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Column 3: Maintenance Action Card */}
+            <div className="bg-gradient-to-br from-emerald-500/10 via-teal-500/5 to-transparent p-5 rounded-xl border border-emerald-500/20 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center gap-2">
+                  <div className="p-1.5 bg-emerald-400/10 text-emerald-400 rounded-lg">
+                    <Wrench size={16} />
+                  </div>
+                  <h5 className="text-[10px] font-black uppercase tracking-wider text-emerald-400">
+                    Action Plan & Field Recommendation
+                  </h5>
+                </div>
+                
+                <p className="text-xs text-zinc-300 font-semibold mt-3 leading-relaxed">
+                  {(() => {
+                    const stg = (device.analysisResult?.earliestFailure?.stage || '').toUpperCase();
+                    if (stg === 'SHEET') {
+                      return "ACTION REQUIRED: Inspect physical sheet connector. Re-seat sheet 1 and sheet 2 cabling securely at the pod base.";
+                    }
+                    if (stg === 'STORAGE' || stg === 'POD') {
+                      return "ACTION REQUIRED: Local pod SD card read/write failure. Replace or re-format the pod micro-SD storage card instantly.";
+                    }
+                    if (stg === 'WIFI' || stg === 'NETWORK') {
+                      return "ACTION REQUIRED: Weak network coverage detected. Reposition the pod closer to the Access Point or install a local WiFi range booster.";
+                    }
+                    if (stg === 'UPLOAD') {
+                      return "ACTION REQUIRED: Upload queue is blocked. Check local router firewall rules preventing outbound secure HTTP data streams to Dozee endpoints.";
+                    }
+                    if (stg === 'XDB' || stg === 'VITALSINT' || stg === 'POSTCOMPUTE') {
+                      return "ACTION REQUIRED: Database write failure. Verify local network storage write permissions, database disk bounds, and schema compatibility.";
+                    }
+                    return "ACTION REQUIRED: Core components verified healthy. Proceed with standard scheduled telemetry maintenance and baseline validation.";
+                  })()}
+                </p>
+              </div>
+
+              <div className="text-[10px] text-zinc-400 font-medium mt-4 border-t border-zinc-800/60 pt-2 flex items-center gap-1.5">
+                <ShieldCheck size={12} className="text-emerald-400" />
+                Deterministic RCA compiled automatically
+              </div>
+            </div>
+          </div>
+
+          {/* Classified Issues Log */}
+          {device.analysisResult?.issues && device.analysisResult.issues.length > 0 && (
+            <div className="bg-zinc-950/50 p-4 rounded-xl border border-zinc-800/80 space-y-2.5">
+              <h5 className="text-[10px] font-bold uppercase tracking-wider text-red-400 flex items-center gap-1.5">
+                ⚠️ Identified Pipeline Warnings & Faults ({device.analysisResult.issues.length})
+              </h5>
+              <div className="divide-y divide-zinc-800 text-xs">
+                {device.analysisResult.issues.map((iss: any, idx: number) => (
+                  <div key={idx} className="py-2.5 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-start gap-2 justify-between">
+                    <span className="font-bold text-zinc-200 font-mono sm:w-1/3 truncate">
+                      {iss.issue}
+                    </span>
+                    <span className="text-zinc-400 font-sans leading-relaxed text-[11px] sm:w-2/3">
+                      {iss.evidence.join(' | ') || 'No additional parameters.'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* AI Diagnostics Copilot Card */}
-      <div className="bg-zinc-50 border border-zinc-200 rounded-2xl p-6 shadow-sm">
+      <div id="ai-copilot" className="bg-zinc-50 border border-zinc-200 rounded-2xl p-6 shadow-sm">
         <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2">
             <div className="p-1 px-2.5 rounded-full bg-emerald-500/10 text-emerald-600 flex items-center gap-1.5 text-xs font-black uppercase tracking-widest">
@@ -2391,39 +3402,260 @@ LIMIT 100`);
       </div>
 
       {/* Event Log */}
-      <div className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
-        <h4 className="text-xs font-black uppercase tracking-widest text-zinc-400 mb-6 flex items-center gap-2">
-          <Clock size={14} />
-          Recent Activity
-        </h4>
+      <div id="activity-logs" className="bg-white p-6 rounded-2xl border border-zinc-100 shadow-sm">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+          <h4 className="text-xs font-black uppercase tracking-widest text-zinc-400 flex items-center gap-2">
+            <Clock size={14} />
+            Recent Activity Log (Pipeline Health & Diagnostics)
+          </h4>
+
+          {/* Color legend guide for values and levels */}
+          <div className="flex items-center gap-3 text-[10px] text-zinc-400 bg-zinc-50/80 px-2.5 py-1 rounded-lg border border-zinc-100 shrink-0">
+            <span className="flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" /> Positive / Connected
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-rose-500" /> Error / Fail
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" /> Warn / Paused
+            </span>
+          </div>
+        </div>
+
         {device.isLoadingLogs ? (
           <EventLogSkeleton />
-        ) : (
-          <div className="space-y-3 max-h-64 overflow-y-auto pr-2 custom-scrollbar">
-            {device.events.slice().reverse().slice(0, 100).map((event, i) => (
-              <div key={i} className="flex gap-3 text-xs leading-relaxed p-2 hover:bg-zinc-50 rounded-lg transition-colors">
-                <span className="text-zinc-400 font-mono shrink-0">
-                  {new Date(event.timestamp * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' })} UTC
-                </span>
-                <span className={`font-bold shrink-0 text-[10px] uppercase tracking-wider ${
-                  event.type === 'critical' || event.type === 'alert_gen' || event.category === 'ALERT'
-                    ? 'text-red-600 bg-red-50 px-1.5 py-0.5 rounded' 
-                    : event.type === 'warning' 
-                      ? 'text-amber-600 bg-amber-50 px-1.5 py-0.5 rounded' 
-                      : 'text-zinc-600 bg-zinc-100 px-1.5 py-0.5 rounded'
-                }`}>
-                  {event.type === 'alert_gen' ? 'ALERT' : event.type}
-                </span>
-                <span className="text-zinc-600">{event.text}</span>
+        ) : (() => {
+          // Compute enriched events with resolved pipeline categorization
+          const enrichedEvents = device.events.slice().reverse().map(event => {
+            let lookupEvent = event.eventId ? getFwEventByEventId(event.eventId) : undefined;
+            if (!lookupEvent && (event.eventName || event.eventType)) {
+              lookupEvent = getFwEventByMetadata(event.eventName, event.eventType);
+            }
+            return {
+              ...event,
+              lookupEvent,
+              pipeline: resolvePipeline(event.eventName, event.eventType, lookupEvent, event.category)
+            };
+          });
+
+          const filteredEvents = selectedPipeline === 'All'
+            ? enrichedEvents.slice(0, 100)
+            : enrichedEvents.filter(e => e.pipeline === selectedPipeline).slice(0, 100);
+
+          const getLevelBadgeStyle = (level?: string) => {
+            const lvl = level?.toUpperCase() || 'INFO';
+            switch (lvl) {
+              case 'DEBUG':
+                return 'bg-zinc-50 text-zinc-500 border border-zinc-200';
+              case 'INFO':
+                return 'bg-blue-50 text-blue-700 border border-blue-200';
+              case 'WARN':
+                return 'bg-amber-50 text-amber-700 border border-amber-200';
+              case 'ERROR':
+                return 'bg-rose-50 text-rose-700 border border-rose-200';
+              case 'CRITICAL':
+                return 'bg-red-100 text-red-800 border border-red-300 font-black animate-pulse';
+              default:
+                return 'bg-zinc-50 text-zinc-500 border border-zinc-200';
+            }
+          };
+
+          const getValueBadgeStyle = (value?: string, name?: string) => {
+            const val = value?.toUpperCase() || '';
+            const nm = name?.toUpperCase() || '';
+            
+            if (!val || val === '—') return '';
+            
+            if (['FAIL', 'FAILED', 'ERROR', 'SD_DEGRADED_MODE', 'RTC_DEGRADED_MODE'].includes(val)) {
+              return 'bg-rose-50 text-rose-700 border border-rose-200 font-bold';
+            }
+            if (val === 'DISCONNECTED' && (nm === 'SHEET1' || nm === 'SHEET2' || nm === 'ONLINE_STATUS' || nm === 'SHEET')) {
+              return 'bg-red-50 text-red-700 border border-red-200 font-bold';
+            }
+            if (val === 'ON_BED') {
+              return 'bg-sky-50 text-sky-700 border border-sky-200 font-bold';
+            }
+            if (val === 'OFF_BED') {
+              return 'bg-orange-50 text-orange-700 border border-orange-200';
+            }
+            if (['CONNECTED', 'SUCCESS', 'COMPLETED', 'OK', 'ONLINE'].includes(val)) {
+              return 'bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold';
+            }
+            if (['DISCONNECTED', 'PAUSED'].includes(val)) {
+              return 'bg-orange-50 text-orange-700 border border-orange-200';
+            }
+            if (['STARTED', 'RESUMED'].includes(val)) {
+              return 'bg-sky-50 text-sky-700 border border-sky-200';
+            }
+            return 'bg-purple-50 text-purple-700 border border-purple-200';
+          };
+
+          const pipelines = ['All', 'Sensor', 'FW Diagnostics', 'Storage', 'Network', 'Upload'];
+
+          return (
+            <div className="space-y-4">
+              {/* Pipeline Category Selection Tabs */}
+              <div className="flex gap-1.5 flex-wrap border-b border-zinc-100 pb-4">
+                {pipelines.map(pipeline => {
+                  const count = pipeline === 'All'
+                    ? enrichedEvents.length
+                    : enrichedEvents.filter(e => e.pipeline === pipeline).length;
+
+                  const isActive = selectedPipeline === pipeline;
+                  return (
+                    <button
+                      key={pipeline}
+                      type="button"
+                      onClick={() => setSelectedPipeline(pipeline)}
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-2",
+                        isActive
+                          ? "bg-zinc-900 text-white shadow-sm"
+                          : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200/80"
+                      )}
+                    >
+                      <span>{pipeline}</span>
+                      <span className={cn(
+                        "px-1.5 py-0.2 text-[9px] rounded-full",
+                        isActive ? "bg-white/20 text-white" : "bg-zinc-200 text-zinc-500"
+                      )}>
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
-            ))}
-            {device.events.length === 0 && (
-              <div className="text-center py-6 text-zinc-400 text-xs italic bg-zinc-50/50 rounded-xl border border-dashed border-zinc-200">
-                No activity logs recorded for this period.
+
+              {/* Categorized Activity Stream */}
+              <div className="space-y-2.5 max-h-[400px] overflow-y-auto pr-2 custom-scrollbar">
+                {filteredEvents.map((event, i) => {
+                  const evName = event.eventName || event.lookupEvent?.eventName;
+                  const evType = event.eventType || event.lookupEvent?.eventType;
+                  const evVal = event.lookupEvent?.value;
+                  const evLvl = event.level || event.lookupEvent?.level || event.type;
+
+                  return (
+                    <div 
+                      key={i} 
+                      className="flex flex-col sm:flex-row sm:items-start gap-3 text-xs p-3 hover:bg-zinc-50 border border-zinc-100/50 rounded-xl transition-colors bg-white/50"
+                    >
+                      {/* Time and Severity badge panel */}
+                      <div className="flex sm:flex-col items-center sm:items-start gap-2 shrink-0 sm:w-28">
+                        <span className="text-zinc-400 font-mono text-[10.5px]">
+                          {new Date(event.timestamp * 1000).toLocaleTimeString(undefined, { 
+                            hour: '2-digit', 
+                            minute: '2-digit', 
+                            second: '2-digit', 
+                            timeZone: 'UTC' 
+                          })} UTC
+                        </span>
+                        <span className={cn(
+                          "font-bold text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded border",
+                          getLevelBadgeStyle(evLvl)
+                        )}>
+                          {evLvl}
+                        </span>
+                      </div>
+
+                      {/* Log text and resolved parameters */}
+                      <div className="flex-1 flex flex-col gap-1.5">
+                        <div className="flex items-start justify-between gap-4">
+                          <span className="text-zinc-700 font-medium">{event.text}</span>
+                          <span className="text-[9px] font-extrabold uppercase tracking-widest px-1.5 py-0.5 rounded-md bg-zinc-100 text-zinc-500 border border-zinc-200/60 shrink-0">
+                            {event.pipeline}
+                          </span>
+                        </div>
+
+                        {/* Property badges: Name, Type, Value, ID */}
+                        {(evName || evType || event.eventId || (evVal && evVal !== '—')) && (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {evName && (
+                              <span className="text-[9px] font-mono bg-indigo-50/80 text-indigo-700 px-1.5 py-0.5 rounded border border-indigo-100">
+                                Name: {evName}
+                              </span>
+                            )}
+                            {evType && (
+                              <span className="text-[9px] font-mono bg-purple-50/80 text-purple-700 px-1.5 py-0.5 rounded border border-purple-100">
+                                Type: {evType}
+                              </span>
+                            )}
+                            {evVal && evVal !== '—' && (
+                              <span className={cn(
+                                "text-[9px] font-mono px-1.5 py-0.5 rounded border",
+                                getValueBadgeStyle(evVal, evName)
+                              )}>
+                                Value: {evVal}
+                              </span>
+                            )}
+                            {event.eventId && (
+                              <span className="text-[9px] font-mono bg-amber-50/80 text-amber-700 px-1.5 py-0.5 rounded border border-amber-100">
+                                ID: {event.eventId}
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Human-friendly log description fallback */}
+                        {(event.body_log_summary || event.lookupEvent?.logSummary) && (
+                          <p className="text-zinc-400 text-[11px] italic pl-2 border-l border-zinc-200 mt-0.5">
+                            Summary: {event.body_log_summary || event.lookupEvent?.logSummary}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {filteredEvents.length === 0 && (
+                  <div className="text-center py-10 text-zinc-400 text-xs italic bg-zinc-50/50 rounded-xl border border-dashed border-zinc-200">
+                    No logs found matching the "{selectedPipeline}" pipeline filter.
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-        )}
+            </div>
+          );
+        })()}
+      </div>
+
+      {/* Smart Issue RCA Modal */}
+      <SmartIssueRCAModal
+        isOpen={showSmartRcaModal}
+        onClose={() => setShowSmartRcaModal(false)}
+        initialDeviceName={device.devicename}
+        initialRecorderId={device.recorderId}
+      />
+      </div>
+
+      {/* Quick Navigation Panel */}
+      <div className="hidden xl:block w-36 shrink-0 sticky top-6 z-20">
+        <div className="bg-zinc-50 border border-zinc-200/80 p-2.5 rounded-2xl space-y-0.5 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+          <p className="text-[9px] font-black uppercase tracking-widest text-zinc-400 mb-1.5 px-1.5">Quick Jump</p>
+          {[
+            { id: 'pairing-timeline', label: 'Pairing Status', icon: LinkIcon },
+            { id: 'pipeline-health', label: 'Pipeline Health', icon: AlertTriangle },
+            { id: 'fsr-signal', label: 'FSR Trend', icon: Activity },
+            { id: 'vitals-trends', label: 'Vitals (HR/BR)', icon: Heart },
+            { id: 'wifi-telemetry', label: 'WiFi Signal', icon: Wifi },
+            { id: 'diagnostic-pipeline', label: 'Pipeline Audit', icon: ShieldCheck },
+            { id: 'ai-copilot', label: 'AI Diagnostics', icon: Sparkles },
+            { id: 'activity-logs', label: 'Activity Logs', icon: Clock }
+          ].map((sec) => (
+            <button
+              key={sec.id}
+              onClick={() => {
+                const el = document.getElementById(sec.id);
+                if (el) {
+                  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }
+              }}
+              className="w-full text-left px-2 py-1 rounded-lg hover:bg-zinc-200/60 text-[11px] font-semibold text-zinc-600 hover:text-zinc-900 transition-all flex items-center gap-1.5 cursor-pointer"
+            >
+              <sec.icon size={11} className="text-zinc-400 shrink-0" />
+              <span className="truncate">{sec.label}</span>
+            </button>
+          ))}
+        </div>
       </div>
     </div>
   );

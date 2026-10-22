@@ -2,64 +2,9 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Standard rule for usage logs
-    match /usageLogs/{logId} {
-      allow read, write: if true;
-    }
-
-    // Rule for Knowledge Base articles / RAG ground-truth
-    match /knowledgeBase/{docId} {
-      allow read, write: if true;
-    }
-
-    // Rule for FSR threshold logs audit history
-    match /fsr_threshold_logs/{docId} {
-      allow read, write: if true;
-    }
-
-    // Rule for Email Triggers rules definition
-    match /email_triggers/{docId} {
-      allow read, write: if true;
-    }
-
-    // Rule for Email dispatch Logs
-    match /email_logs/{docId} {
-      allow read, write: if true;
-    }
-
-    // Rule for test connection documents
-    match /test/{docId} {
-      allow read, write: if true;
-    }
-
-    // Rule for DAR historical scans
-    match /dar_historical_scans/{docId} {
-      allow read, write: if true;
-    }
-
-    // Rule for Alert Acknowledgments cache
-    match /alert_acknowledgments/{docId} {
-      allow read, write: if true;
-    }
-
-    // Rule for Cached Intervals Store
-    match /cached_intervals_store/{docId} {
-      allow read, write: if true;
-    }
-
-    // Rule for DAR v2 hourly records
-    match /dar_v2_hourly/{docId} {
-      allow read, write: if true;
-    }
-
-    // Rule for Facility Daily Status
-    match /facility_daily_status/{docId} {
-      allow read, write: if true;
-    }
-
-    // Default deny
     match /{document=**} {
-      allow read, write: if false;
+      allow read, write: if true;
     }
   }
 }
+

@@ -1151,7 +1151,7 @@ export default function DARDashboard({ onBack }: DARDashboardProps) {
             ) : (
               <div className="space-y-4">
                 {darHistory.map((run: any) => {
-                  const runDate = new Date(run.timestamp).toLocaleString();
+                  const runDate = new Date(run.timestamp).toLocaleString(undefined, { timeZone: 'UTC' }) + ' UTC';
                   const stats = run.overallStats || {};
                   
                   return (

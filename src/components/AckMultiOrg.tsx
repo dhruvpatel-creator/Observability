@@ -49,6 +49,7 @@ export default function AckMultiOrg({ themeMode, timezone }: AckMultiOrgProps) {
   const [fromDateMulti, setFromDateMulti] = useState<string>(formatDateForInput(defaultFromDateMulti));
   const [toDateMulti, setToDateMulti] = useState<string>(formatDateForInput(new Date()));
 
+  const [viewMode, setViewMode] = useState<"weekly" | "monthly">("weekly");
   const [multiOrgData, setMultiOrgData] = useState<any | null>(null);
   const [isMultiLoading, setIsMultiLoading] = useState<boolean>(false);
   const [multiError, setMultiError] = useState<string | null>(null);
@@ -79,14 +80,15 @@ export default function AckMultiOrg({ themeMode, timezone }: AckMultiOrgProps) {
     return true;
   };
 
-  const handleFetchMultiOrgResults = async (customStart?: string, customEnd?: string) => {
+  const handleFetchMultiOrgResults = async (customStart?: string, customEnd?: string, customViewMode?: "weekly" | "monthly") => {
     setIsMultiLoading(true);
     setMultiError(null);
     try {
       const actualFrom = customStart || fromDateMulti;
       const actualTo = customEnd || toDateMulti;
+      const actualMode = customViewMode || viewMode;
 
-      const url = `/api/ack-multi-org-heatmap?fromDate=${actualFrom}&toDate=${actualTo}&timezone=${encodeURIComponent(timezone)}`;
+      const url = `/api/ack-multi-org-heatmap?fromDate=${actualFrom}&toDate=${actualTo}&timezone=${encodeURIComponent(timezone)}&viewMode=${actualMode}`;
       const res = await fetch(url);
       if (!res.ok) {
         throw new Error(`API Error: ${res.status} - Failed to process Multi-Org Heatmap`);
@@ -101,56 +103,46 @@ export default function AckMultiOrg({ themeMode, timezone }: AckMultiOrgProps) {
     }
   };
 
+  const getLast2MonthsStartDate = () => {
+    const now = new Date();
+    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+    return formatDateForInput(d);
+  };
+
+  const handleViewModeChange = (newMode: "weekly" | "monthly") => {
+    if (newMode === viewMode) return;
+    setViewMode(newMode);
+    setSelectedCell(null);
+
+    let startToUse = fromDateMulti;
+    let endToUse = toDateMulti;
+
+    if (newMode === "monthly") {
+      startToUse = getLast2MonthsStartDate();
+      endToUse = formatDateForInput(new Date());
+      setFromDateMulti(startToUse);
+      setToDateMulti(endToUse);
+    } else {
+      const d = new Date();
+      d.setDate(d.getDate() - 56);
+      startToUse = formatDateForInput(d);
+      endToUse = formatDateForInput(new Date());
+      setFromDateMulti(startToUse);
+      setToDateMulti(endToUse);
+    }
+    handleFetchMultiOrgResults(startToUse, endToUse, newMode);
+  };
+
   useEffect(() => {
     handleFetchMultiOrgResults();
   }, [timezone]);
 
-  // Generate dynamic Friday-to-Thursday weekly columns for heatmap comparison
+  // Generate dynamic Friday-to-Thursday weekly columns for heatmap comparison from DB response
   const getWeeklyColumns = () => {
     if (multiOrgData && multiOrgData.columns && multiOrgData.columns.length > 0) {
       return multiOrgData.columns;
     }
-    
-    // Client-side fallback if data hasn't loaded yet
-    const startObj = new Date(`${fromDateMulti}T00:00:00.000Z`);
-    const endObj = new Date(`${toDateMulti}T23:59:59.999Z`);
-    const limitMs = endObj.getTime();
-
-    const columns = [];
-    let currentStart = new Date(startObj);
-
-    // Roll forward to next Friday
-    const startDay = currentStart.getUTCDay();
-    if (startDay !== 5) {
-      const daysToAdd = (5 - startDay + 7) % 7;
-      currentStart.setUTCDate(currentStart.getUTCDate() + daysToAdd);
-    }
-
-    let weekIndex = 1;
-    while (currentStart.getTime() <= limitMs) {
-      const nextThursday = new Date(currentStart);
-      nextThursday.setUTCDate(nextThursday.getUTCDate() + 6);
-      nextThursday.setUTCHours(23, 59, 59, 999);
-
-      const label = `${currentStart.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })} - ${nextThursday.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })}`;
-      columns.push({
-        label: `Wk ${weekIndex}: ${label}`,
-        startMs: currentStart.getTime(),
-        endMs: nextThursday.getTime() + 1
-      });
-
-      if (nextThursday.getTime() > limitMs) {
-        break;
-      }
-
-      currentStart.setUTCDate(currentStart.getUTCDate() + 7);
-      weekIndex++;
-    }
-
-    if (columns.length === 0) {
-      columns.push({ label: "Entire Range", startMs: startObj.getTime(), endMs: limitMs });
-    }
-    return columns;
+    return [];
   };
 
   const getCellStats = (facilityId: string, colIdx: number) => {
@@ -195,7 +187,9 @@ export default function AckMultiOrg({ themeMode, timezone }: AckMultiOrgProps) {
         let rowStr = `"${f.name}","${f.account}"`;
         cols.forEach((c, colIdx) => {
           const stats = getCellStats(f.id, colIdx);
-          const formattedVal = multiMetric === "volume" ? stats.value : `${stats.value.toFixed(1)}%`;
+          const formattedVal = stats.total === 0
+            ? ""
+            : (multiMetric === "volume" ? stats.value : `${stats.value.toFixed(1)}%`);
           rowStr += `,${formattedVal}`;
         });
         rows += rowStr + "\n";
@@ -388,6 +382,37 @@ export default function AckMultiOrg({ themeMode, timezone }: AckMultiOrgProps) {
         </div>
 
         <div className="flex items-center gap-3">
+          {/* Timeframe View Mode Toggle: Weekly vs Monthly */}
+          <div className="flex items-center gap-1.5">
+            <span className={`text-[11px] font-bold ${themeMode === "excelLight" ? "text-zinc-800" : "text-zinc-400"}`}>
+              Granularity:
+            </span>
+            <div className="flex rounded-lg overflow-hidden border border-zinc-200 dark:border-zinc-800 text-[11px]">
+              <button
+                type="button"
+                onClick={() => handleViewModeChange("weekly")}
+                className={`px-3 py-1.5 font-bold cursor-pointer transition-all ${
+                  viewMode === "weekly"
+                    ? (themeMode === "excelLight" ? "bg-[#0055D2] text-white" : "bg-[#0055D2] text-white")
+                    : (themeMode === "excelLight" ? "bg-white text-zinc-650 hover:bg-zinc-100" : "bg-zinc-950 text-zinc-400 hover:bg-zinc-900")
+                }`}
+              >
+                Weekly
+              </button>
+              <button
+                type="button"
+                onClick={() => handleViewModeChange("monthly")}
+                className={`px-3 py-1.5 font-bold cursor-pointer transition-all border-l border-zinc-200 dark:border-zinc-800 ${
+                  viewMode === "monthly"
+                    ? (themeMode === "excelLight" ? "bg-[#0055D2] text-white" : "bg-[#0055D2] text-white")
+                    : (themeMode === "excelLight" ? "bg-white text-zinc-650 hover:bg-zinc-100" : "bg-zinc-950 text-zinc-400 hover:bg-zinc-900")
+                }`}
+              >
+                Monthly
+              </button>
+            </div>
+          </div>
+
           <div className="flex rounded-lg overflow-hidden border border-zinc-200 dark:border-zinc-800 text-[11px]">
             <button
               onClick={() => setMultiMetric("actionAck")}
@@ -751,10 +776,12 @@ export default function AckMultiOrg({ themeMode, timezone }: AckMultiOrgProps) {
                   <span className="block text-[10px] uppercase font-bold text-zinc-500">Calculated Cycle Period</span>
                   <span className={`block text-sm font-bold mt-1 ${
                     themeMode === "excelLight" ? "text-zinc-800" : "text-white"
-                  }`}>{col.label.split(":")[1] || col.label}</span>
+                  }`}>{col.subLabel || col.label}</span>
                   <span className={`block text-xs mt-1 font-sans ${
                     themeMode === "excelLight" ? "text-zinc-600" : "text-zinc-400"
-                  }`}>Friday 00:00 to Thursday 23:59 (Facility Local Coordinates)</span>
+                  }`}>
+                    {viewMode === "monthly" ? "Calendar Month (Facility Local Time)" : "Friday 00:00 to Thursday 23:59 (Facility Local Time)"}
+                  </span>
                 </div>
 
                 <div>

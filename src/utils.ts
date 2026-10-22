@@ -7,6 +7,77 @@ import Papa from 'papaparse';
 import { DeviceRecord, TimelineEvent, Config, DeviceStatus, WiFiDataPoint, FacilityDevice, FacilityReport } from './types';
 import { ORG_MAPPING } from './constants';
 import { getDeviceCategory, loadDeviceCategoryThresholds } from './deviceSettings';
+import { analyzeDevice } from './utils/analyzeDevice';
+
+/**
+ * Parses WIFI_RSSI event values formatted as "X,Y" where X is RSSI (dBm) and Y is WiFi speed.
+ * Also supports values prefixed with timestamp "timestamp::X,Y".
+ */
+export const parseWifiRssiAndSpeed = (rawValue?: string | null): {
+  rssi: string;
+  speed: string;
+  rawRssiNum: number | null;
+  speedKbps: number | null;
+  cleanRaw: string;
+} => {
+  if (!rawValue) return { rssi: '', speed: '', rawRssiNum: null, speedKbps: null, cleanRaw: '' };
+
+  let clean = String(rawValue).trim();
+  if (clean.includes('::')) {
+    clean = clean.split('::').slice(1).join('::').trim();
+  }
+  if (!clean) return { rssi: '', speed: '', rawRssiNum: null, speedKbps: null, cleanRaw: '' };
+
+  const parts = clean.split(',');
+  const part0 = (parts[0] || '').trim();
+  const part1 = parts.slice(1).join(',').trim();
+
+  let rssi = '';
+  let rawRssiNum: number | null = null;
+  if (part0) {
+    const num = parseInt(part0.replace(/[^\d-]/g, ''), 10);
+    if (!isNaN(num)) {
+      rawRssiNum = num > 0 ? -num : num; // Ensure RSSI is negative dBm
+      rssi = `${rawRssiNum} dBm`;
+    } else {
+      rssi = part0.endsWith('dBm') ? part0 : `${part0} dBm`;
+    }
+  }
+
+  let speed = '';
+  let speedKbps: number | null = null;
+  if (part1) {
+    const numMatch = part1.match(/([\d.]+)/);
+    if (numMatch) {
+      const parsedNum = parseFloat(numMatch[1]);
+      if (!isNaN(parsedNum)) {
+        speedKbps = parsedNum;
+        if (part1.toLowerCase().includes('mbps')) {
+          speed = `${parsedNum} Mbps`;
+          speedKbps = parsedNum * 1000;
+        } else if (part1.toLowerCase().includes('kbps')) {
+          if (parsedNum >= 1000) {
+            speed = `${(parsedNum / 1000).toFixed(1)} Mbps (${parsedNum} Kbps)`;
+          } else {
+            speed = `${parsedNum} Kbps`;
+          }
+        } else {
+          if (parsedNum >= 1000) {
+            speed = `${(parsedNum / 1000).toFixed(1)} Mbps (${parsedNum} Kbps)`;
+          } else {
+            speed = `${parsedNum} Kbps`;
+          }
+        }
+      } else {
+        speed = part1;
+      }
+    } else {
+      speed = part1;
+    }
+  }
+
+  return { rssi, speed, rawRssiNum, speedKbps, cleanRaw: clean };
+};
 
 export const fetchFacilityData = async (sheetId: string, gid?: string, sheetName?: string): Promise<FacilityDevice[]> => {
   let url = `/api/proxy-sheet?sheetId=${sheetId}`;
@@ -218,7 +289,8 @@ export const processDeviceData = (
     const wifiData: WiFiDataPoint[] = [];
 
     if (rawEvents) {
-      const eventParts = rawEvents.split('|').map((p: string) => p.trim()).filter(Boolean);
+      // Use lookahead to avoid splitting on the internal pipe " | " of eventName | eventType logs
+      const eventParts = rawEvents.split(/\s*\|\s*(?=\d+\s+(?:\[|→|[A-Za-z]))/).map((p: string) => p.trim()).filter(Boolean);
       eventParts.forEach((part: string) => {
         // New format: timestamp [TAG] Description
         // Old format: timestamp → Description
@@ -275,6 +347,39 @@ export const processDeviceData = (
             }
           }
 
+          // Filter out routine precompute, computeworker, and postcompute started/ended/completed lifecycle logs
+          const lowerSummary = (body_log_summary || '').toLowerCase();
+          const isComputeEvent = category === 'COMPUTE' || lowerText.includes('compute') || lowerText.includes('precompute') || lowerText.includes('computeworker') || lowerText.includes('postcompute');
+
+          if (isComputeEvent) {
+            // Keep critical diagnostic indicators like Low Confidence and Low FSR
+            const isCriticalComputeIssue = 
+              lowerText.includes('confidence') || 
+              lowerText.includes('low fsr') || 
+              lowerSummary.includes('confidence') || 
+              lowerSummary.includes('low fsr');
+
+            if (!isCriticalComputeIssue) {
+              const hasLifecycleNoise = 
+                lowerText.includes('started') || 
+                lowerText.includes('ended') || 
+                lowerText.includes('finished') || 
+                lowerText.includes('completed') ||
+                lowerSummary.includes('started') || 
+                lowerSummary.includes('ended') || 
+                lowerSummary.includes('finished') || 
+                lowerSummary.includes('completed') ||
+                lowerSummary.includes('start') || 
+                lowerSummary.includes('end') ||
+                !body_log_summary || 
+                body_log_summary.trim() === '';
+
+              if (hasLifecycleNoise) {
+                return; // Skip routine precompute, compute worker, and postcompute started/ended/completed logs
+              }
+            }
+          }
+
           // Map categories to types
           if (category === 'SENSOR') type = 'sensor';
           else if (category === 'MONITORING') type = 'monitoring';
@@ -288,6 +393,7 @@ export const processDeviceData = (
             else type = 'compute';
           }
           else if (category === 'ALERT') type = 'alert_gen';
+          else if (category === 'FW_DIAGNOSTICS') type = 'fw_diagnostics';
           
           // Legacy heuristics for refinement
           if (lowerText.includes('confidence')) {
@@ -296,21 +402,59 @@ export const processDeviceData = (
             type = 'low_fsr';
           } else if (lowerText.includes('file stuck')) {
             type = 'file_stuck';
-          } else if (lowerText.includes('weak wifi')) {
-            type = 'wifi_issue';
-            const rssiMatch = text.match(/\(([-\d]+)\s*dBm/);
-            if (rssiMatch) {
-              wifiData.push({
-                timestamp: timestamp * 1000,
-                rssi: parseInt(rssiMatch[1]),
-                bandwidth: 0
-              });
+          } else if (lowerText.includes('weak wifi') || lowerText.includes('wifi rssi') || lowerText.includes('wifi signal')) {
+            type = lowerText.includes('weak') ? 'wifi_issue' : 'network';
+            const parenMatch = text.match(/\(([^)]+)\)/);
+            if (parenMatch) {
+              const parsed = parseWifiRssiAndSpeed(parenMatch[1]);
+              if (parsed.rawRssiNum !== null) {
+                wifiData.push({
+                  timestamp: timestamp * 1000,
+                  rssi: parsed.rawRssiNum,
+                  bandwidth: parsed.speedKbps || 0,
+                  speedFormatted: parsed.speed,
+                  raw: parsed.cleanRaw
+                });
+              }
             }
           } else if (lowerText.includes('offline')) {
             type = 'offline';
           }
 
-          events.push({ timestamp, text: text || 'Unknown Event', type, category, body_log_summary });
+          let eventId: string | undefined = undefined;
+          let eventName: string | undefined = undefined;
+          let eventType: string | undefined = undefined;
+          
+          if (text.includes(' | ')) {
+            const textParts = text.split(' | ').map(p => p.trim()).filter(Boolean);
+            
+            // Check if first part is an Event ID (e.g. EVN_UPTS_ERROR_ID)
+            if (textParts[0].toUpperCase().startsWith('EVN_') && textParts[0].toUpperCase().endsWith('_ID')) {
+              eventId = textParts[0].toUpperCase();
+              if (textParts.length >= 3) {
+                eventName = textParts[1];
+                eventType = textParts[2];
+                text = `${eventName} (${eventType})`;
+              } else if (textParts.length === 2) {
+                eventName = textParts[1];
+                text = eventName;
+              }
+            } else {
+              // Standard format: EVENT_NAME | EVENT_TYPE
+              eventName = textParts[0];
+              eventType = textParts[1];
+              text = `${eventName} (${eventType})`;
+            }
+          }
+
+          if (!eventId) {
+            const evnMatch = (text + ' ' + (category || '')).match(/(EVN_[A-Z0-9_]+_ID)/i);
+            if (evnMatch) {
+              eventId = evnMatch[1].toUpperCase();
+            }
+          }
+
+          events.push({ timestamp, text: text || 'Unknown Event', type, category, body_log_summary, eventId, eventName, eventType });
         }
       });
     }
@@ -330,14 +474,21 @@ export const processDeviceData = (
     });
     events = deduplicated;
 
-    // Analyze status and issues
-    const issues: string[] = [];
+    // Run the new systematic deterministic device analysis model
+    const analysisResult = analyzeDevice(
+      row,
+      events,
+      wifiData,
+      config,
+      currentTime,
+      analysisWindow ? { start: normalizeToSeconds(analysisWindow.start), end: normalizeToSeconds(analysisWindow.end) } : undefined
+    );
+
+    // Maintain backwards compatibility with legacy status maps for UI rendering
     let status: DeviceStatus = 'No Compute Logs';
-    
     const lastLogTime = lastComputeworkerLog;
     const lastEventTime = events.length > 0 ? events[events.length - 1].timestamp : null;
     
-    // Use SQL counts primarily for robustness, fallback to timeline counts
     const lowConfidenceCount = Number(row.low_confidence_count || events.filter(e => e.type === 'low_confidence').length);
     const lowFsrCount = Number(row.low_fsr_count || events.filter(e => e.type === 'low_fsr').length);
     const disconnectCount = Number(row.sheet_disconnect_count || events.filter(e => e.type === 'disconnect').length);
@@ -345,8 +496,6 @@ export const processDeviceData = (
     const fileStuckCount = Number(row.file_stuck_count || events.filter(e => e.type === 'file_stuck').length);
 
     const offlineCount = events.filter(e => e.type === 'offline').length;
-    
-    // Counters from SQL
     const upload_error_count = Number(row.upload_error_count || 0);
     const weak_wifi_count = Number(row.weak_wifi_count || 0);
     const sheet_disconnect_count = Number(row.sheet_disconnect_count || 0);
@@ -356,7 +505,6 @@ export const processDeviceData = (
     const lastActiveTime = lastComputeworkerLog || lastSeenLog;
     const isOfflineByHeartbeat = lastActiveTime ? ((currentTime - lastActiveTime) > (t.offlineThreshold * 60)) : false;
 
-    // Refined Status logic
     if (offlineCount > 0 || row.latest_online_status === 'OFFLINE' || isOfflineByHeartbeat) {
       status = 'Offline';
     } else if (disconnectCount >= 60 || sheet_disconnect_count >= 10) {
@@ -383,43 +531,9 @@ export const processDeviceData = (
       status = 'Healthy';
     }
 
-    // Issue detection
-    if (offlineCount > 0 || isOfflineByHeartbeat) {
-      issues.push(`Device reported OFFLINE status or exceeded heartbeat interval (${t.offlineThreshold} min)`);
-    }
-    if (wifiDisconnectCount >= t.wifiDisconnectCount) {
-      issues.push(`WiFi disconnects exceeded limit: (${wifiDisconnectCount}/${t.wifiDisconnectCount})`);
-    } else if (wifiDisconnectCount > 0) {
-      issues.push(`WiFi disconnects detected (${wifiDisconnectCount})`);
-    }
-    if (lowConfidenceCount > 0) {
-      issues.push(`Low confidence events detected (${lowConfidenceCount})`);
-    }
-    if (lowFsrCount > 0) {
-      issues.push(`Low FSR (Not Occupied) events detected (${lowFsrCount})`);
-    }
-    if (disconnectCount > 0) {
-      issues.push(`Sheet disconnect cycles detected (${disconnectCount})`);
-    }
-    if (fileStuckCount >= t.fileStuckLimit && t.fileStuckLimit > 0) {
-      issues.push(`Critical: Log files stuck on pod (count: ${fileStuckCount})`);
-    } else if (fileStuckCount > 0) {
-      issues.push('Log files stuck on pod');
-    }
-    
-    if (upload_error_count > 0) {
-      issues.push(`Upload errors detected (${upload_error_count})`);
-    }
-    if (weak_wifi_count >= t.weakWifiCount) {
-      issues.push(`Weak WiFi signal exceeded limit: (${weak_wifi_count}/${t.weakWifiCount})`);
-    } else if (weak_wifi_count > 0) {
-      issues.push(`Weak WiFi signal detected (${weak_wifi_count})`);
-    }
-    if (sheet_disconnect_count > 0) {
-      issues.push(`Sheet disconnects detected (${sheet_disconnect_count})`);
-    }
-    
-    // User ID Change Detection
+    // Convert new structured issues + evidence to standard format
+    const issues = analysisResult.issues.map(i => `${i.issue}: ${i.evidence.join(' | ') || 'No extra evidence'}`);
+
     let deduplicatedUserIds = allUserIds;
     if (allUserIds) {
       const ids = Array.from(new Set(allUserIds.split(' | ').map((id: string) => id.trim()).filter(Boolean)));
@@ -450,6 +564,10 @@ export const processDeviceData = (
       events,
       status,
       issues,
+      analysisResult,
+      report: analysisResult.report,
+      primaryStatus: analysisResult.primaryStatus,
+      earliestFailure: analysisResult.earliestFailure,
       alertCount: Number(row.alert_count || lowConfidenceCount),
       disconnectCount: Number(row.sheet_disconnect_count || disconnectCount),
       wifiDisconnectCount,
@@ -473,7 +591,19 @@ export const processDeviceData = (
       last_precompute_log: Number(row.last_precompute_log || 0),
       compute_user_ids: row.compute_user_ids || '',
       alert_count: Number(row.alert_count || 0),
-      latest_wifi_rssi: row.latest_wifi_rssi ? `-${row.latest_wifi_rssi.split(',')[0]} dBm` : '',
+      ...(() => {
+        const rawWifi = row.latest_wifi_raw || row.latest_wifi_rssi_raw || row.latest_wifi_rssi;
+        const parsed = parseWifiRssiAndSpeed(rawWifi);
+        const finalRssi = row.latest_wifi_rssi && row.latest_wifi_rssi.includes('dBm') ? row.latest_wifi_rssi : (parsed.rssi || (row.latest_wifi_rssi ? `${row.latest_wifi_rssi} dBm` : ''));
+        const finalSpeed = row.latest_wifi_speed || parsed.speed || '';
+        const finalSpeedKbps = row.latest_wifi_speed_kbps !== undefined && row.latest_wifi_speed_kbps !== null ? Number(row.latest_wifi_speed_kbps) : (parsed.speedKbps !== null ? parsed.speedKbps : undefined);
+        return {
+          latest_wifi_rssi: finalRssi,
+          latest_wifi_speed: finalSpeed,
+          latest_wifi_speed_kbps: finalSpeedKbps,
+          latest_wifi_raw: parsed.cleanRaw || row.latest_wifi_raw || row.latest_wifi_rssi || ''
+        };
+      })(),
       latest_online_status: row.latest_online_status || '',
       last_online_status_time: Number(row.last_online_status_time || 0),
       online_status_events: Number(row.online_status_events || 0),
@@ -481,9 +611,11 @@ export const processDeviceData = (
       low_fsr_count: Number(row.low_fsr_count || 0),
       wifi_disconnect_count: Number(row.wifi_disconnect_count || 0),
       file_stuck_count: Number(row.file_stuck_count || 0),
+      fwVersion: (row.fw_version || row.fwVersion || row.firmware_version || '').toString().trim() || undefined,
       vitalCount,
       operationalStatus,
-      wifiData
+      wifiData,
+      wifiAvgRssi: wifiData.length > 0 ? Math.round(wifiData.reduce((acc, d) => acc + d.rssi, 0) / wifiData.length) : undefined
     };
   });
 

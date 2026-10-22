@@ -142,6 +142,7 @@ export default function AckAnalyticsDashboardView({ timezone, themeMode }: AckAn
   const [isSimulated, setIsSimulated] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [responderSearchText, setResponderSearchText] = useState("");
+  const [trendGranularity, setTrendGranularity] = useState<"weekly" | "monthly">("weekly");
 
   const facilityMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -371,41 +372,46 @@ export default function AckAnalyticsDashboardView({ timezone, themeMode }: AckAn
     });
   }, [records, selectedOrgs, facilityMap]);
 
-  // 3. Weekly Composition & Trend (Using Composited Recharts Chart)
-  const weeklyTrendData = useMemo(() => {
-    // Group records by calendar week starting Sunday/Monday
-    const weekMap: Record<string, { total: number; ackedAndAction: number }> = {};
+  // 3. Weekly / Monthly Composition & Trend (Using Composited Recharts Chart)
+  const trendData = useMemo(() => {
+    // Group records by week or calendar month
+    const timeMap: Record<string, { total: number; ackedAndAction: number }> = {};
     
     records.forEach(r => {
       if (!r.timestamp_cst) return;
       const date = new Date(r.timestamp_cst);
       if (isNaN(date.getTime())) return;
 
-      // Get Week label (e.g. "Jun 01")
-      const firstDayOfWeek = new Date(date);
-      const day = firstDayOfWeek.getDay();
-      const diff = firstDayOfWeek.getDate() - day + (day === 0 ? -6 : 1); // Adjust for Monday
-      firstDayOfWeek.setDate(diff);
-      const label = firstDayOfWeek.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-
-      if (!weekMap[label]) {
-        weekMap[label] = { total: 0, ackedAndAction: 0 };
+      let label = "";
+      if (trendGranularity === "monthly") {
+        label = date.toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
+      } else {
+        // Get Week label (e.g. "Jun 01")
+        const firstDayOfWeek = new Date(date);
+        const day = firstDayOfWeek.getUTCDay();
+        const diff = firstDayOfWeek.getUTCDate() - day + (day === 0 ? -6 : 1); // Adjust for Monday
+        firstDayOfWeek.setUTCDate(diff);
+        label = firstDayOfWeek.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
       }
-      weekMap[label].total += 1;
+
+      if (!timeMap[label]) {
+        timeMap[label] = { total: 0, ackedAndAction: 0 };
+      }
+      timeMap[label].total += 1;
       if (r.current_final_status === 'ACKED' || r.current_final_status === 'ACTION_LOGGED') {
-        weekMap[label].ackedAndAction += 1;
+        timeMap[label].ackedAndAction += 1;
       }
     });
 
-    return Object.entries(weekMap).map(([week, val]) => {
+    return Object.entries(timeMap).map(([period, val]) => {
       const rate = val.total > 0 ? Math.round((val.ackedAndAction / val.total) * 100) : 0;
       return {
-        week,
+        period,
         "Alert Volume": val.total,
         "Ack Rate (%)": rate
       };
     });
-  }, [records]);
+  }, [records, trendGranularity]);
 
   // 4. Time of Day response performance (Hour distribution)
   const hourlyDistribution = useMemo(() => {
@@ -453,9 +459,9 @@ export default function AckAnalyticsDashboardView({ timezone, themeMode }: AckAn
       'Action Logged Interventions': f.actionLogged,
       'Opened No Actions': f.opened,
       'No Responses': f.noResponse,
-      'Overall Response Rate % (Action+Ack)': `${f.actionAckPercent}%`,
-      'Direct Acknowledged Rate %': `${f.ackPercent}%`,
-      'Mean Time to Acknowledge (MTTA)': f.total > 0 && f.avgMs > 0 ? `${(f.avgMs / (1000 * 60)).toFixed(1)} min` : '-'
+      'Overall Response Rate % (Action+Ack)': f.total > 0 ? `${f.actionAckPercent}%` : '',
+      'Direct Acknowledged Rate %': f.total > 0 ? `${f.ackPercent}%` : '',
+      'Mean Time to Acknowledge (MTTA)': f.total > 0 && f.avgMs > 0 ? `${(f.avgMs / (1000 * 60)).toFixed(1)} min` : ''
     }));
 
     const csv = Papa.unparse(exportData);
@@ -623,12 +629,14 @@ export default function AckAnalyticsDashboardView({ timezone, themeMode }: AckAn
         </div>
       )}
 
-      {isSimulated && (
-        <div className="bg-amber-50 border border-amber-200 text-amber-800 px-4 py-3 rounded-xl flex items-center gap-2.5 text-xs font-semibold shadow-xs">
-          <AlertTriangle className="text-amber-500 flex-shrink-0" size={16} />
-          <span>Demonstration mode enabled: Cached records rendered utilizing localized High-Fidelity SQLite alerts store.</span>
+      {loading ? (
+        <div className="bg-white border border-zinc-200 p-12 rounded-2xl flex flex-col items-center justify-center gap-3 shadow-xs my-4">
+          <RefreshCw className="animate-spin text-purple-600" size={28} />
+          <span className="text-xs font-bold text-zinc-700 tracking-wider">Querying Persistent ACK Database...</span>
+          <p className="text-[11px] text-zinc-500">Retrieving alert notification response metrics directly from stored database records.</p>
         </div>
-      )}
+      ) : (
+        <>
 
       {/* 2. KPI Metrics Panels */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
@@ -710,21 +718,41 @@ export default function AckAnalyticsDashboardView({ timezone, themeMode }: AckAn
       {/* 3. Recharts Section: Weekly Composed & Time of Day */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         
-        {/* Weekly Trend Composed Chart (8/12) */}
+        {/* Weekly / Monthly Trend Composed Chart (8/12) */}
         <div className="lg:col-span-8 p-5 rounded-2xl border shadow-sm flex flex-col justify-between bg-white border-zinc-200 text-zinc-800">
           <div className="flex items-center justify-between border-b border-zinc-200 pb-3 mb-4">
             <h3 className="text-xs font-black uppercase text-zinc-800 flex items-center gap-1.5">
               <BarChart3 size={16} className="text-purple-600" />
-              Weekly Response Performance & Alert Volume Trend
+              {trendGranularity === "monthly" ? "Monthly" : "Weekly"} Response Performance & Alert Volume Trend
             </h3>
+            <div className="flex rounded-lg overflow-hidden border border-zinc-200 text-[10px] font-bold">
+              <button
+                type="button"
+                onClick={() => setTrendGranularity("weekly")}
+                className={`px-2.5 py-1 transition-all ${
+                  trendGranularity === "weekly" ? "bg-[#0055D2] text-white" : "bg-white text-zinc-600 hover:bg-zinc-100"
+                }`}
+              >
+                Weekly
+              </button>
+              <button
+                type="button"
+                onClick={() => setTrendGranularity("monthly")}
+                className={`px-2.5 py-1 border-l border-zinc-200 transition-all ${
+                  trendGranularity === "monthly" ? "bg-[#0055D2] text-white" : "bg-white text-zinc-600 hover:bg-zinc-100"
+                }`}
+              >
+                Monthly
+              </button>
+            </div>
           </div>
 
           <div className="h-64 w-full">
-            {weeklyTrendData.length > 0 ? (
+            {trendData.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={weeklyTrendData} margin={{ top: 10, right: -5, left: -20, bottom: 5 }}>
+                <ComposedChart data={trendData} margin={{ top: 10, right: -5, left: -20, bottom: 5 }}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e4e4e7" />
-                  <XAxis dataKey="week" fontSize={9} fontWeight="bold" stroke="#71717a" />
+                  <XAxis dataKey="period" fontSize={9} fontWeight="bold" stroke="#71717a" />
                   <YAxis yAxisId="left" fontSize={9} fontFamily="JetBrains Mono" label={{ value: 'Alert Volume', angle: -90, position: 'insideLeft', style: {fontSize: 8, fill: '#3f3f46', fontWeight: 'bold'} }} stroke="#71717a" />
                   <YAxis yAxisId="right" orientation="right" domain={[0, 100]} fontSize={9} fontFamily="JetBrains Mono" label={{ value: 'Ack Rate %', angle: 90, position: 'insideRight', style: {fontSize: 8, fill: '#3f3f46', fontWeight: 'bold'} }} stroke="#71717a" />
                   <Tooltip 
@@ -1155,6 +1183,8 @@ export default function AckAnalyticsDashboardView({ timezone, themeMode }: AckAn
           </table>
         </div>
       </div>
+      </>
+      )}
 
     </div>
   );

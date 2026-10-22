@@ -23,8 +23,10 @@ import {
   Check,
   ShieldCheck,
   Zap,
-  HelpCircle
+  HelpCircle,
+  Database
 } from 'lucide-react';
+import BulkSyncModal from './BulkSyncModal';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -68,6 +70,7 @@ export default function ExecutiveDashboard({ onBack }: ExecutiveDashboardProps) 
   // Config & Data States
   const [billingConfig, setBillingConfig] = useState<RevenueBillingConfig>(DEFAULT_REVENUE_BILLING_CONFIG);
   const [showConfigModal, setShowConfigModal] = useState<boolean>(false);
+  const [showBulkSyncModal, setShowBulkSyncModal] = useState<boolean>(false);
   const [rawHourlyRecords, setRawHourlyRecords] = useState<HourlyDeviceRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -443,6 +446,15 @@ export default function ExecutiveDashboard({ onBack }: ExecutiveDashboardProps) 
 
           {/* Action Buttons */}
           <div className="flex flex-wrap items-center gap-3">
+            <button
+              onClick={() => setShowBulkSyncModal(true)}
+              className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 rounded-xl text-white text-sm font-semibold transition-all shadow-md cursor-pointer border border-cyan-400/30"
+              title="Open Bulk Data Ingestion Window"
+            >
+              <Database className="w-4 h-4 text-cyan-200" />
+              <span>Bulk Data Sync</span>
+            </button>
+
             <button
               onClick={() => setShowConfigModal(true)}
               className="flex items-center gap-2 px-4 py-2 bg-slate-900 border border-slate-700 hover:border-slate-500 rounded-xl text-slate-200 text-sm font-medium transition-all shadow-md cursor-pointer hover:bg-slate-800"
@@ -1190,6 +1202,13 @@ export default function ExecutiveDashboard({ onBack }: ExecutiveDashboardProps) 
           </div>
         </div>
       )}
+
+      {/* Bulk Sync Data Ingestion Modal */}
+      <BulkSyncModal
+        isOpen={showBulkSyncModal}
+        onClose={() => setShowBulkSyncModal(false)}
+        onSyncComplete={fetchData}
+      />
     </div>
   );
 }

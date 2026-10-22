@@ -41,10 +41,15 @@ export type IssueType =
 export type TimelineEvent = {
   timestamp: number; // epoch
   text: string;
-  type: 'low_confidence' | 'low_fsr' | 'disconnect' | 'file_stuck' | 'other' | 'critical' | 'warning' | 'info' | 'success' | 'wifi_issue' | 'offline' | 'sensor' | 'monitoring' | 'network' | 'upload' | 'storage' | 'compute' | 'alert_gen' | 'precompute' | 'computeworker' | 'postcompute';
-  category?: 'SENSOR' | 'MONITORING' | 'NETWORK' | 'UPLOAD' | 'STORAGE' | 'COMPUTE' | 'ALERT';
+  type: string;
+  category?: 'SENSOR' | 'MONITORING' | 'NETWORK' | 'UPLOAD' | 'STORAGE' | 'COMPUTE' | 'ALERT' | 'FW_DIAGNOSTICS';
   label?: string;
   body_log_summary?: string;
+  eventId?: string;
+  priority?: number;
+  level?: string;
+  eventName?: string;
+  eventType?: string;
 };
 
 export interface FsrDataPoint {
@@ -67,7 +72,9 @@ export interface FsrProperties {
 export interface WiFiDataPoint {
   timestamp: number;
   rssi: number;
-  bandwidth: number;
+  bandwidth: number; // speed in Kbps
+  speedFormatted?: string;
+  raw?: string;
 }
 
 export interface WiFiStatEvent {
@@ -102,6 +109,7 @@ export interface TelemetryData {
   userRecords: UserRecord[];
   isLoading: boolean;
   error: string | null;
+  vitalsSource?: 'OpenObserve' | 'Production API' | 'none';
 }
 
 export type DeepDiveData = TelemetryData;
@@ -116,10 +124,13 @@ export interface DeviceRecord {
   events: TimelineEvent[];
   fsrData?: FsrDataPoint[];
   fsrProperties?: FsrProperties;
+  fsrSource?: 'OpenObserve' | 'Production API' | 'none';
+  vitalsSource?: 'OpenObserve' | 'Production API' | 'none';
   recorderId?: string;
   ward?: string;
   bed?: string;
   model?: string;
+  fwVersion?: string;
   status: DeviceStatus;
   issues: string[];
   alertCount: number;
@@ -150,6 +161,9 @@ export interface DeviceRecord {
   compute_user_ids?: string;
   alert_count?: number;
   latest_wifi_rssi?: string;
+  latest_wifi_speed?: string;
+  latest_wifi_speed_kbps?: number;
+  latest_wifi_raw?: string;
   latest_online_status?: string;
   last_online_status_time?: number;
   online_status_events?: number;
@@ -175,6 +189,10 @@ export interface DeviceRecord {
   deepDive?: TelemetryData;
   isLoadingLogs?: boolean;
   isLoadingMeta?: boolean;
+  analysisResult?: any;
+  report?: string;
+  earliestFailure?: any;
+  primaryStatus?: string;
 }
 
 export interface FacilityStats {
@@ -247,4 +265,67 @@ export interface Config {
   offlineThreshold: number; // minutes
   disconnectDurationThreshold: number; // minutes
   alertFrequencyThreshold: number; // count
+}
+
+export interface SmartRcaHourlyMetric {
+  hourIndex: number;
+  startTimeSec: number;
+  endTimeSec: number;
+  startTimeISO: string;
+  endTimeISO: string;
+  vitalsCount: number;
+  fsrCount: number;
+  lowFsrCount: number;
+  hasMoreThan5Vitals: boolean;
+}
+
+export interface SmartRcaOutcome {
+  success: boolean;
+  deviceName: string;
+  recorderId: string;
+  timeWindow: {
+    startTimeSec: number;
+    endTimeSec: number;
+    startTimeISO: string;
+    endTimeISO: string;
+    durationHours: number;
+  };
+  isIssue: boolean;
+  status: 'NO_ISSUE' | 'PATIENT_NOT_ON_BED' | 'ISSUE_DETECTED';
+  primaryIssueCode: string;
+  primaryIssueLabel: string;
+  ruleMatched: string;
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'NORMAL';
+  category: 'HARDWARE' | 'NETWORK' | 'PIPELINE' | 'CLINICAL_SIGNAL' | 'OPERATIONAL' | 'NONE';
+  confidenceScore: number;
+  rootCauseExplanation: string;
+  recommendedAction: string;
+  patientOnBed?: boolean;
+  hourlyMetrics: SmartRcaHourlyMetric[];
+  summary: {
+    isCurrentlyPaired: boolean;
+    currentUser: string | null;
+    bed: string | null;
+    ward: string | null;
+    orgName: string | null;
+    totalPairLogs: number;
+    totalFsrSamples: number;
+    avgFsr: number | null;
+    lowFsrCount: number;
+    fsrLowerLimit: number;
+    totalVitalSamples: number;
+    avgHeartRate: number | null;
+    avgBreathRate: number | null;
+    allHoursHaveMoreThan5Vitals: boolean;
+    totalHoursAnalyzed: number;
+    hoursWithOver5Vitals: number;
+    hoursWithZeroVitals: number;
+    hasPrecomputeLogs: boolean;
+    isLowFsr: boolean;
+    lastOccupancyEvent?: any;
+    latestWifiRssi?: string | null;
+    latestWifiSpeed?: string | null;
+    weakWifiCount?: number;
+    totalWifiSamples?: number;
+  };
 }

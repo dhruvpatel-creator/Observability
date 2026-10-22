@@ -33,7 +33,17 @@ import {
   BookOpen,
   Plus,
   Loader2,
-  Folder
+  Folder,
+  Trash2,
+  Copy,
+  Download,
+  Table as TableIcon,
+  FileSpreadsheet,
+  FileCode,
+  UploadCloud,
+  Sparkles,
+  ClipboardList,
+  AlertCircle
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
@@ -62,9 +72,10 @@ import Papa from 'papaparse';
 import { auth, logActivity } from '../lib/firebase';
 import { signOut } from 'firebase/auth';
 
-import { DeviceRecord, Config, DashboardStats, DeviceStatus, PairLog, UserRecord, TelemetryData } from '../types';
-import { parseRawData, processDeviceData } from '../utils';
+import { DeviceRecord, Config, DashboardStats, DeviceStatus, PairLog, UserRecord, TelemetryData, FsrProperties } from '../types';
+import { parseRawData, processDeviceData, eventPreservingDownsample } from '../utils';
 import DeviceDetail from './DeviceDetail';
+import { SmartIssueRCAModal } from './SmartIssueRCAModal';
 import { 
   loadDeviceCategoryThresholds, 
   saveDeviceCategoryThresholds, 
@@ -72,6 +83,7 @@ import {
   DeviceTypeThresholds,
   getDeviceCategory
 } from '../deviceSettings';
+import { exportAllDevicesToExcel, exportAllDevicesToCsv, exportAllDevicesToJson } from '../utils/exportAnalysis';
 
 // --- UI Components ---
 
@@ -233,8 +245,19 @@ const Sparkline = ({ data: rawData, properties, isLoading, width = 160, height =
 
 // --- Main Dashboard ---
 
+export interface CsvBatchRow {
+  id: string;
+  deviceName: string;
+  userId: string;
+  startTimeStr: string;
+  endTimeStr: string;
+  startTime: number; // in microseconds
+  endTime: number;   // in microseconds
+}
+
 export default function Dashboard({ onNavigateToFacility, initialDevices }: { onNavigateToFacility?: () => void, initialDevices?: string[] }) {
   const [data, setData] = useState<DeviceRecord[]>([]);
+  const [isSmartRcaModalOpen, setIsSmartRcaModalOpen] = useState(false);
   const initialDevicesString = React.useMemo(() => initialDevices?.join(', ') || '', [initialDevices]);
   const [deviceInput, setDeviceInput] = useState(initialDevicesString);
   const [userInput, setUserInput] = useState('');
@@ -263,6 +286,8 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
   const [activeFilter, setActiveFilter] = useState<'All' | 'Active' | 'Inactive'>('All');
   const [selectedDevice, setSelectedDevice] = useState<DeviceRecord | null>(null);
   const [isConfigOpen, setIsConfigOpen] = useState(false);
+  const [showExportMenuTop, setShowExportMenuTop] = useState(false);
+  const [showExportMenuBottom, setShowExportMenuBottom] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'thresholds' | 'deviceThresholds' | 'grounding'>('thresholds');
   const [deviceThresholds, setDeviceThresholds] = useState<Record<DeviceCategory, DeviceTypeThresholds>>(() => loadDeviceCategoryThresholds());
   const [selectedCat, setSelectedCat] = useState<DeviceCategory>('VS');
@@ -288,15 +313,28 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
         ? deviceInput.split(/[,\s\n]+/).map(s => s.trim()).filter(Boolean)
         : [];
       const requestedDevices = sourceTab === 'csv'
-        ? csvBatch.map(b => b.deviceName || b.userId || '')
+        ? csvBatch.map(b => b.deviceName.trim() || b.userId.trim() || '').filter(Boolean)
         : sourceTab === 'device' ? deviceNames : undefined;
+
+      const batchMap: Map<string, { startTime: number, endTime: number }> | undefined = sourceTab === 'csv' && csvBatch.length > 0 
+        ? new Map()
+        : undefined;
+
+      if (batchMap && sourceTab === 'csv') {
+        csvBatch.forEach(b => {
+          const dName = b.deviceName.trim();
+          const uId = b.userId.trim();
+          if (dName) batchMap.set(dName, { startTime: b.startTime, endTime: b.endTime });
+          if (uId) batchMap.set(uId, { startTime: b.startTime, endTime: b.endTime });
+        });
+      }
 
       const processed = processDeviceData(
         rawHits, 
         config, 
         Date.now() / 1000,
         { start: startTimestamp, end: endTimestamp },
-        undefined,
+        batchMap,
         requestedDevices
       );
       setData(processed);
@@ -423,9 +461,12 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
       setIsSyncingConfFolder(false);
     }
   };
-  const [csvBatch, setCsvBatch] = useState<{ userId?: string, deviceName?: string, startTime: number, endTime: number }[]>([]);
+  const [csvBatch, setCsvBatch] = useState<CsvBatchRow[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [isFetchingFsr, setIsFetchingFsr] = useState(false);
+  const [isPasteModalOpen, setIsPasteModalOpen] = useState(false);
+  const [pasteInputText, setPasteInputText] = useState('');
+  const [batchFetchProgress, setBatchFetchProgress] = useState<{ current: number, total: number, device: string } | null>(null);
 
   useEffect(() => {
     if (initialDevicesString) {
@@ -448,18 +489,24 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
     
     setIsFetchingFsr(true);
     try {
-      // Fetch both FSR analysis and FSR properties safely in parallel!
-      const fsrPromise = fetch(`/api/fsr-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`)
+      // Fetch both FSR analysis (with fallback) and FSR properties safely in parallel!
+      const fsrPromise = fetch(`/api/fsr-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}&recorderId=${encodeURIComponent(device.recorderId)}`)
         .then(async res => {
           if (res.ok) {
-            const data = await res.json();
-            return Array.isArray(data) ? data : [];
+            const json = await res.json();
+            if (Array.isArray(json)) {
+              return { data: json, source: 'OpenObserve' as const };
+            }
+            return {
+              data: Array.isArray(json?.data) ? json.data : [],
+              source: json?.source === 'production_api' ? ('Production API' as const) : (json?.source === 'openobserve' ? ('OpenObserve' as const) : ('none' as const))
+            };
           }
-          return [];
+          return { data: [], source: 'none' as const };
         })
         .catch(e => {
           console.error("Error fetching FSR analysis:", e);
-          return [];
+          return { data: [], source: 'none' as const };
         });
 
       const propPromise = fetch(`/api/fsr-properties?deviceId=${device.recorderId}`)
@@ -472,30 +519,32 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
           return null;
         });
 
-      const [rawData, fsrProp] = await Promise.all([fsrPromise, propPromise]);
+      const [fsrRes, fsrProp] = await Promise.all([fsrPromise, propPromise]);
       let fsrData: any[] = [];
       const lowerThreshold = (fsrProp && fsrProp.FsrBaseline !== undefined && fsrProp.FsrThreshold !== undefined)
         ? (fsrProp.FsrBaseline - fsrProp.FsrThreshold)
         : 150;
 
-      const safeRawData = Array.isArray(rawData) ? rawData : [];
+      const safeRawData = Array.isArray(fsrRes.data) ? fsrRes.data : [];
       fsrData = safeRawData.map((d: any) => {
-        const val = d.fsr;
+        const val = d.fsr ?? d.FsrValue;
         const isLow = val < lowerThreshold;
         return {
           ...d,
           FsrValue: val,
-          unixTimestamp: d.time,
+          unixTimestamp: d.time ?? d.unixTimestamp,
           isLowFsr: isLow,
           occupiedFsrValue: isLow ? null : val
         };
       });
 
+      const fsrSource = fsrRes.source;
+
       // Update the device in the data array
-      setData(prev => prev.map(d => d.devicename === device.devicename ? { ...d, fsrData, fsrProperties: fsrProp } : d));
+      setData(prev => prev.map(d => d.devicename === device.devicename ? { ...d, fsrData, fsrProperties: fsrProp, fsrSource } : d));
       // Also update selected device if it's the same one
       if (selectedDevice?.devicename === device.devicename) {
-        setSelectedDevice(prev => prev ? { ...prev, fsrData, fsrProperties: fsrProp } : null);
+        setSelectedDevice(prev => prev ? { ...prev, fsrData, fsrProperties: fsrProp, fsrSource } : null);
       }
     } catch (error) {
       console.error("Error fetching FSR data:", error);
@@ -512,7 +561,52 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
     if ((!device.telemetry && !device.deepDive) || device.telemetry?.isLoading || device.deepDive?.isLoading) {
       fetchDeviceTelemetry(device);
     }
+    if (!device.fwVersion && device.devicename) {
+      fetch(`/api/device-fw-version?devicename=${encodeURIComponent(device.devicename)}`)
+        .then(res => res.ok ? res.json() : null)
+        .then(res => {
+          if (res?.fwVersion) {
+            setData(prev => prev.map(d => d.devicename === device.devicename ? { ...d, fwVersion: res.fwVersion } : d));
+            setSelectedDevice(prev => prev && prev.devicename === device.devicename ? { ...prev, fwVersion: res.fwVersion } : prev);
+          }
+        })
+        .catch(err => console.warn("Failed to fetch FW version for selected device:", err));
+    }
   };
+
+  // Batch backfill firmware versions for devices that don't have it yet
+  useEffect(() => {
+    const devicesNeedingFw = data.filter(d => d.devicename && !d.fwVersion).map(d => d.devicename);
+    if (devicesNeedingFw.length === 0) return;
+
+    const uniqueNames = Array.from(new Set(devicesNeedingFw)).slice(0, 100);
+    let isCancelled = false;
+
+    fetch('/api/device-fw-versions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ devicenames: uniqueNames })
+    })
+      .then(res => res.ok ? res.json() : null)
+      .then(result => {
+        if (!isCancelled && result && result.versions) {
+          const versions = result.versions as Record<string, string>;
+          setData(prev => prev.map(d => {
+            const v = versions[d.devicename];
+            return v && !d.fwVersion ? { ...d, fwVersion: v } : d;
+          }));
+          setSelectedDevice(prev => {
+            if (prev && versions[prev.devicename] && !prev.fwVersion) {
+              return { ...prev, fwVersion: versions[prev.devicename] };
+            }
+            return prev;
+          });
+        }
+      })
+      .catch(err => console.warn("Batch FW version fetch failed:", err));
+
+    return () => { isCancelled = true; };
+  }, [data.length]);
 
   const fetchDeviceTelemetry = async (device: DeviceRecord) => {
     if (!device.recorderId || !device.analysisStart || !device.analysisEnd) return;
@@ -566,8 +660,10 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
       
       const lastLog = safePairLogs.length > 0 ? safePairLogs[0] : null; 
       let userRecords: UserRecord[] = [];
+      let vitalsSource: 'OpenObserve' | 'Production API' | 'none' = 'none';
 
       if (safeRawVitals.length > 0) {
+        vitalsSource = 'OpenObserve';
         userRecords = safeRawVitals.map((v: any) => ({
           Timestamp: v.time,
           HeartRate: v.HR === -1 ? null : v.HR,
@@ -596,6 +692,9 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
             userRecords = safeLegacy.map((r: any) => ({
               ...r
             }));
+            if (userRecords.length > 0) {
+              vitalsSource = 'Production API';
+            }
           }
         } catch (e) {
           console.error("Error fetching legacy vitals:", e);
@@ -613,7 +712,8 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
           r.BpDia !== null
         ),
         isLoading: false,
-        error: null
+        error: null,
+        vitalsSource
       };
 
       const operationalStatus: 'Active' | 'Inactive' | 'Unpaired' = 
@@ -626,7 +726,8 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
         telemetry,
         deepDive: telemetry,
         operationalStatus,
-        vitalCount: telemetry.userRecords.length
+        vitalCount: telemetry.userRecords.length,
+        vitalsSource
       } : d));
       if (selectedDevice?.devicename === device.devicename) {
         setSelectedDevice(prev => prev ? { 
@@ -634,7 +735,8 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
           telemetry,
           deepDive: telemetry,
           operationalStatus,
-          vitalCount: telemetry.userRecords.length
+          vitalCount: telemetry.userRecords.length,
+          vitalsSource
         } : null);
       }
     } catch (err: any) {
@@ -648,6 +750,94 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
         setSelectedDevice(prev => prev ? { ...prev, telemetry: { ...(prev.telemetry || { lastPairLog: null, userRecords: [], isLoading: false, error: null }), isLoading: false, error: errorMsg }, deepDive: { ...(prev.deepDive || { lastPairLog: null, userRecords: [], isLoading: false, error: null }), isLoading: false, error: errorMsg } } : null);
       }
     }
+  };
+
+  const parseDateTimeToMicroseconds = (input: string | number, fallbackMs?: number): number => {
+    if (!input) return fallbackMs ? fallbackMs * 1000 : Date.now() * 1000;
+    if (typeof input === 'number') {
+      if (input > 1000000000000000) return input; // already microseconds
+      if (input > 1000000000000) return input * 1000; // milliseconds to microseconds
+      if (input > 1000000000) return input * 1000000; // seconds to microseconds
+      return input * 1000;
+    }
+    const str = String(input).trim();
+    const num = Number(str);
+    if (!isNaN(num) && str.length >= 10 && !str.includes('-') && !str.includes(':') && !str.includes('/')) {
+      return parseDateTimeToMicroseconds(num, fallbackMs);
+    }
+
+    // Direct UTC-safe pattern parsing to avoid local timezone shifting
+    const numbers = str.match(/\d+/g);
+    if (numbers && numbers.length >= 3) {
+      let year = 0;
+      let month = 0;
+      let day = 0;
+      let hour = 0;
+      let minute = 0;
+      let second = 0;
+
+      const n0 = parseInt(numbers[0], 10);
+      const n1 = parseInt(numbers[1], 10);
+      const n2 = parseInt(numbers[2], 10);
+
+      if (n0 >= 1000) {
+        // YYYY-MM-DD or YYYY/MM/DD
+        year = n0;
+        month = n1;
+        day = n2;
+      } else if (n2 >= 1000) {
+        // DD-MM-YYYY or MM-DD-YYYY or DD/MM/YYYY
+        year = n2;
+        if (n0 > 12) {
+          day = n0;
+          month = n1;
+        } else if (n1 > 12) {
+          day = n1;
+          month = n0;
+        } else {
+          // Default fallback to Day-Month-Year (standard Indian/European CSV format)
+          day = n0;
+          month = n1;
+        }
+      }
+
+      if (numbers.length >= 6) {
+        hour = parseInt(numbers[3], 10);
+        minute = parseInt(numbers[4], 10);
+        second = parseInt(numbers[5], 10);
+      }
+
+      if (year >= 1000 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        return Date.UTC(year, month - 1, day, hour, minute, second) * 1000;
+      }
+    }
+
+    // Fallback standard parse with 'Z' suffix to force UTC if needed
+    const normalized = (str.includes('Z') || str.includes('+') || (str.includes('-') && str.split('-').length > 3)) 
+      ? str 
+      : `${str.replace(' ', 'T')}Z`;
+    const d = new Date(normalized);
+    const ms = isNaN(d.getTime()) ? new Date(str).getTime() : d.getTime();
+    if (isNaN(ms)) return fallbackMs ? fallbackMs * 1000 : Date.now() * 1000;
+    return ms * 1000;
+  };
+
+  const formatMicrosecondsToUtcStr = (microsec: number): string => {
+    const ms = Math.floor(microsec / 1000);
+    try {
+      return formatInTimeZone(new Date(ms), 'UTC', 'yyyy-MM-dd HH:mm:ss');
+    } catch {
+      return new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+    }
+  };
+
+  const calculateDurationStr = (startMicro: number, endMicro: number): string => {
+    if (!startMicro || !endMicro || endMicro <= startMicro) return 'Invalid';
+    const hours = (endMicro - startMicro) / (1000000 * 3600);
+    if (hours < 1) return `${Math.round(hours * 60)}m`;
+    if (hours < 24) return `${hours.toFixed(1)}h`;
+    const days = (hours / 24).toFixed(1);
+    return `${days}d`;
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement> | React.DragEvent) => {
@@ -664,69 +854,246 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
       header: true,
       skipEmptyLines: true,
       complete: (results) => {
-        const parsed = results.data.map((row: any) => {
-          const userId = row.userid || row.UserId || row.user_id;
-          const deviceName = row.devicename || row.DeviceName || row.device_name;
-          const start = row.start_time || row.StartTime || row.start;
-          const end = row.end_time || row.EndTime || row.end;
+        const defaultStartMs = new Date(startDateTime + 'Z').getTime() || Date.now() - 24 * 3600 * 1000;
+        const defaultEndMs = new Date(endDateTime + 'Z').getTime() || Date.now();
 
-          if ((!deviceName && !userId) || !start || !end) return null;
+        const parsed: CsvBatchRow[] = results.data.map((row: any) => {
+          const userId = (row.userid || row.UserId || row.user_id || row.user || row['User ID'] || row['User Id'] || '').toString().trim();
+          const deviceName = (row.devicename || row.DeviceName || row.device_name || row.device || row['Device Name'] || row['Device'] || '').toString().trim();
+          const start = (row.start_time || row.StartTime || row.start || row['Start Time'] || row['start time'] || '').toString().trim();
+          const end = (row.end_time || row.EndTime || row.end || row['End Time'] || row['end time'] || '').toString().trim();
 
-          // Normalize to UTC if no timezone is provided
-          const parseUtc = (s: string) => {
-            const normalized = (s.includes('Z') || s.includes('+') || (s.includes('-') && s.split('-').length > 3)) 
-              ? s 
-              : `${s.replace(' ', 'T')}Z`;
-            const d = new Date(normalized);
-            return isNaN(d.getTime()) ? new Date(s).getTime() : d.getTime();
+          if (!deviceName && !userId) return null;
+
+          const startTime = start ? parseDateTimeToMicroseconds(start, defaultStartMs) : defaultStartMs * 1000;
+          const endTime = end ? parseDateTimeToMicroseconds(end, defaultEndMs) : defaultEndMs * 1000;
+
+          return {
+            id: Math.random().toString(36).substring(2, 9),
+            userId,
+            deviceName,
+            startTimeStr: formatMicrosecondsToUtcStr(startTime),
+            endTimeStr: formatMicrosecondsToUtcStr(endTime),
+            startTime,
+            endTime
           };
-
-          const startTime = parseUtc(start) * 1000; // to microseconds
-          const endTime = parseUtc(end) * 1000;
-
-          if (isNaN(startTime) || isNaN(endTime)) return null;
-
-          return { userId, deviceName, startTime, endTime };
-        }).filter(Boolean) as { userId?: string, deviceName?: string, startTime: number, endTime: number }[];
+        }).filter(Boolean) as CsvBatchRow[];
 
         if (parsed.length > 0) {
-          setCsvBatch(parsed);
-          setSourceTab('csv'); // We'll use specific mode logic but with batch data
-          alert(`Successfully parsed ${parsed.length} devices from CSV.`);
+          setCsvBatch(prev => [...prev, ...parsed]);
+          setSourceTab('csv');
         } else {
-          alert("Could not find required columns (userid/devicename, start_time, end_time) in CSV.");
+          alert("Could not find valid rows (devicename / userid, start_time, end_time) in CSV.");
         }
       }
     });
   };
 
-  const handleExportCSV = () => {
-    if (filteredData.length === 0) return;
-
-    const exportData = filteredData.map(d => ({
-      'Device Name': d.devicename,
-      'Organization': d.orgName,
-      'Status': d.status,
-      'Last Upload': d.lastUploadTime ? formatInTimeZone(d.lastUploadTime * 1000, 'UTC', 'yyyy-MM-dd HH:mm:ss') : 'N/A',
-      'Last Seen': d.lastSeenLog ? formatInTimeZone(d.lastSeenLog * 1000, 'UTC', 'yyyy-MM-dd HH:mm:ss') : 'N/A',
-      'Issues': d.issues.join(' | '),
-      'Low Conf Count': d.events.filter(e => e.type === 'low_confidence').length,
-      'Low FSR Count': d.events.filter(e => e.type === 'low_fsr').length,
-      'Disconnect Count': d.events.filter(e => e.type === 'disconnect').length,
-      'File Stuck Count': d.events.filter(e => e.type === 'file_stuck').length,
-      'Timeline Snapshot': d.events.map(e => `[${formatInTimeZone(e.timestamp * 1000, 'UTC', 'MMM d, HH:mm')}] ${e.text}`).join(' | ')
+  const handleAddBatchRow = (count: number = 1) => {
+    const defaultStartMs = new Date(startDateTime + 'Z').getTime() || Date.now() - 24 * 3600 * 1000;
+    const defaultEndMs = new Date(endDateTime + 'Z').getTime() || Date.now();
+    const newRows: CsvBatchRow[] = Array.from({ length: count }, () => ({
+      id: Math.random().toString(36).substring(2, 9),
+      deviceName: '',
+      userId: '',
+      startTimeStr: formatInTimeZone(new Date(defaultStartMs), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+      endTimeStr: formatInTimeZone(new Date(defaultEndMs), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+      startTime: defaultStartMs * 1000,
+      endTime: defaultEndMs * 1000
     }));
+    setCsvBatch(prev => [...prev, ...newRows]);
+  };
 
-    const csv = Papa.unparse(exportData);
+  const handleUpdateBatchRow = (id: string, field: keyof CsvBatchRow, value: string) => {
+    setCsvBatch(prev => prev.map(row => {
+      if (row.id !== id) return row;
+      const updated = { ...row, [field]: value };
+      if (field === 'startTimeStr') {
+        updated.startTime = parseDateTimeToMicroseconds(value, Math.floor(row.startTime / 1000));
+      } else if (field === 'endTimeStr') {
+        updated.endTime = parseDateTimeToMicroseconds(value, Math.floor(row.endTime / 1000));
+      }
+      return updated;
+    }));
+  };
+
+  const handleRemoveBatchRow = (id: string) => {
+    setCsvBatch(prev => prev.filter(r => r.id !== id));
+  };
+
+  const handleDuplicateBatchRow = (row: CsvBatchRow) => {
+    const duplicated: CsvBatchRow = {
+      ...row,
+      id: Math.random().toString(36).substring(2, 9)
+    };
+    setCsvBatch(prev => [...prev, duplicated]);
+  };
+
+  const handleApplyGlobalDatesToAllRows = () => {
+    const defaultStartMs = new Date(startDateTime + 'Z').getTime() || Date.now() - 24 * 3600 * 1000;
+    const defaultEndMs = new Date(endDateTime + 'Z').getTime() || Date.now();
+    setCsvBatch(prev => prev.map(row => ({
+      ...row,
+      startTimeStr: formatInTimeZone(new Date(defaultStartMs), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+      endTimeStr: formatInTimeZone(new Date(defaultEndMs), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+      startTime: defaultStartMs * 1000,
+      endTime: defaultEndMs * 1000
+    })));
+  };
+
+  const handleSetRowToGlobal = (id: string) => {
+    const defaultStartMs = new Date(startDateTime + 'Z').getTime() || Date.now() - 24 * 3600 * 1000;
+    const defaultEndMs = new Date(endDateTime + 'Z').getTime() || Date.now();
+    setCsvBatch(prev => prev.map(row => {
+      if (row.id !== id) return row;
+      return {
+        ...row,
+        startTimeStr: formatInTimeZone(new Date(defaultStartMs), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        endTimeStr: formatInTimeZone(new Date(defaultEndMs), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        startTime: defaultStartMs * 1000,
+        endTime: defaultEndMs * 1000
+      };
+    }));
+  };
+
+  const handleLoadSampleBatch = () => {
+    const now = Date.now();
+    const samples: CsvBatchRow[] = [
+      {
+        id: 'sample-1',
+        deviceName: 'DOZ-10078',
+        userId: '',
+        startTimeStr: formatInTimeZone(new Date(now - 24 * 3600 * 1000), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        endTimeStr: formatInTimeZone(new Date(now), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        startTime: (now - 24 * 3600 * 1000) * 1000,
+        endTime: now * 1000
+      },
+      {
+        id: 'sample-2',
+        deviceName: 'DOZ-10110',
+        userId: '',
+        startTimeStr: formatInTimeZone(new Date(now - 48 * 3600 * 1000), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        endTimeStr: formatInTimeZone(new Date(now - 24 * 3600 * 1000), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        startTime: (now - 48 * 3600 * 1000) * 1000,
+        endTime: (now - 24 * 3600 * 1000) * 1000
+      },
+      {
+        id: 'sample-3',
+        deviceName: 'DOZ-10188',
+        userId: '',
+        startTimeStr: formatInTimeZone(new Date(now - 72 * 3600 * 1000), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        endTimeStr: formatInTimeZone(new Date(now), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        startTime: (now - 72 * 3600 * 1000) * 1000,
+        endTime: now * 1000
+      }
+    ];
+    setCsvBatch(samples);
+  };
+
+  const handleDownloadTemplate = () => {
+    const templateRows = [
+      {
+        devicename: 'DOZ-10078',
+        userid: '',
+        start_time: formatInTimeZone(new Date(Date.now() - 24 * 3600 * 1000), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        end_time: formatInTimeZone(new Date(), 'UTC', 'yyyy-MM-dd HH:mm:ss')
+      },
+      {
+        devicename: 'DOZ-10110',
+        userid: '',
+        start_time: formatInTimeZone(new Date(Date.now() - 48 * 3600 * 1000), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        end_time: formatInTimeZone(new Date(Date.now() - 24 * 3600 * 1000), 'UTC', 'yyyy-MM-dd HH:mm:ss')
+      },
+      {
+        devicename: '',
+        userid: 'eaa2cc7e-0aeb-4933-a838-1e5241ab7cf9',
+        start_time: formatInTimeZone(new Date(Date.now() - 12 * 3600 * 1000), 'UTC', 'yyyy-MM-dd HH:mm:ss'),
+        end_time: formatInTimeZone(new Date(), 'UTC', 'yyyy-MM-dd HH:mm:ss')
+      }
+    ];
+    const csv = Papa.unparse(templateRows);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `device_health_export_${formatInTimeZone(new Date(), 'UTC', 'yyyyMMdd_HHmm')}.csv`);
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
+    link.href = url;
+    link.download = 'batch_devices_template.csv';
     link.click();
-    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePasteData = (text: string, mode: 'append' | 'replace') => {
+    if (!text.trim()) return;
+    const lines = text.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const defaultStartMs = new Date(startDateTime + 'Z').getTime() || Date.now() - 24 * 3600 * 1000;
+    const defaultEndMs = new Date(endDateTime + 'Z').getTime() || Date.now();
+
+    const parsed: CsvBatchRow[] = [];
+    lines.forEach(line => {
+      const parts = line.split(/[\t,;]+/).map(p => p.trim().replace(/^["']|["']$/g, ''));
+      if (parts.length === 0 || !parts[0]) return;
+
+      const firstLower = parts[0].toLowerCase();
+      if (firstLower === 'devicename' || firstLower === 'device_name' || firstLower === 'device name' || firstLower === 'userid' || firstLower === 'user_id') {
+        return;
+      }
+
+      const identifier = parts[0];
+      const isUuid = identifier.length > 25 && identifier.includes('-');
+      const deviceName = isUuid ? '' : identifier;
+      const userId = isUuid ? identifier : (parts[3] || '');
+      
+      const startStr = parts[1] || '';
+      const endStr = parts[2] || '';
+
+      const startTime = startStr ? parseDateTimeToMicroseconds(startStr, defaultStartMs) : defaultStartMs * 1000;
+      const endTime = endStr ? parseDateTimeToMicroseconds(endStr, defaultEndMs) : defaultEndMs * 1000;
+
+      parsed.push({
+        id: Math.random().toString(36).substring(2, 9),
+        deviceName,
+        userId,
+        startTimeStr: formatMicrosecondsToUtcStr(startTime),
+        endTimeStr: formatMicrosecondsToUtcStr(endTime),
+        startTime,
+        endTime
+      });
+    });
+
+    if (parsed.length > 0) {
+      setCsvBatch(prev => mode === 'replace' ? parsed : [...prev, ...parsed]);
+      setSourceTab('csv');
+      setIsPasteModalOpen(false);
+      setPasteInputText('');
+    }
+  };
+
+  const handleExportAll = (format: 'excel' | 'csv' | 'json') => {
+    const devicesToExport = filteredData.length > 0 ? filteredData : data;
+    if (devicesToExport.length === 0) return;
+    const startSec = Math.floor(new Date(startDateTime + 'Z').getTime() / 1000);
+    const endSec = Math.floor(new Date(endDateTime + 'Z').getTime() / 1000);
+    if (format === 'excel') {
+      exportAllDevicesToExcel(devicesToExport, {
+        analysisStart: startSec,
+        analysisEnd: endSec,
+        facilityName: 'Fleet Analysis',
+        sourceTab
+      });
+    } else if (format === 'csv') {
+      exportAllDevicesToCsv(devicesToExport, {
+        analysisStart: startSec,
+        analysisEnd: endSec,
+        facilityName: 'Fleet Analysis',
+        sourceTab
+      });
+    } else {
+      exportAllDevicesToJson(devicesToExport, {
+        analysisStart: startSec,
+        analysisEnd: endSec,
+        facilityName: 'Fleet Analysis',
+        sourceTab
+      });
+    }
   };
 
   const stats = useMemo<DashboardStats>(() => {
@@ -784,28 +1151,33 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
     const endTimestampSec = Math.floor(endTimestampMs / 1000);
 
     const requestedDevices = sourceTab === 'csv'
-      ? csvBatch.map(b => b.deviceName || b.userId || '').filter(Boolean)
+      ? csvBatch.map(b => b.deviceName.trim() || b.userId.trim() || '').filter(Boolean)
       : sourceTab === 'device' ? deviceNames : userIds;
 
     // 1. INSTANT SKELETON INITIALIZATION
-    const initialSkeleton: DeviceRecord[] = requestedDevices.map(name => ({
-      devicename: name,
-      organizationId: null,
-      status: 'Syncing...' as DeviceStatus,
-      operationalStatus: 'Inactive' as const,
-      lastUploadTime: null,
-      lastSeenLog: null,
-      lastComputeworkerLog: null,
-      events: [],
-      issues: [],
-      wifiData: [],
-      rawLogCount: 0,
-      analysisStart: startTimestampSec,
-      analysisEnd: endTimestampSec,
-      isLoadingLogs: true,
-      isLoadingMeta: true,
-      vitalCount: 0
-    }));
+    const initialSkeleton: DeviceRecord[] = requestedDevices.map(name => {
+      const bItem = csvBatch.find(b => b.deviceName.trim() === name || b.userId.trim() === name);
+      const devStartSec = (sourceTab === 'csv' && bItem) ? Math.floor(bItem.startTime / 1000000) : startTimestampSec;
+      const devEndSec = (sourceTab === 'csv' && bItem) ? Math.floor(bItem.endTime / 1000000) : endTimestampSec;
+      return {
+        devicename: name,
+        organizationId: null,
+        status: 'Syncing...' as DeviceStatus,
+        operationalStatus: 'Inactive' as const,
+        lastUploadTime: null,
+        lastSeenLog: null,
+        lastComputeworkerLog: null,
+        events: [],
+        issues: [],
+        wifiData: [],
+        rawLogCount: 0,
+        analysisStart: devStartSec,
+        analysisEnd: devEndSec,
+        isLoadingLogs: true,
+        isLoadingMeta: true,
+        vitalCount: 0
+      };
+    });
 
     // Instantly transition UI to main dashboard view!
     setData(initialSkeleton);
@@ -839,12 +1211,27 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
 
         let allHits: any[] = [];
         if (sourceTab === 'csv' && csvBatch.length > 0) {
-          const CHUNK_SIZE = 10;
-          for (let i = 0; i < csvBatch.length; i += CHUNK_SIZE) {
-            const chunk = csvBatch.slice(i, i + CHUNK_SIZE);
-            const result = await fetchWithRetry({ ...baseBody, batch: chunk });
-            if (result.hits) allHits = [...allHits, ...result.hits];
+          const validItems = csvBatch.filter(b => (b.deviceName || '').trim() || (b.userId || '').trim());
+          for (let i = 0; i < validItems.length; i++) {
+            const item = validItems[i];
+            const itemBody = {
+              ...baseBody,
+              deviceName: item.deviceName ? item.deviceName.trim() : undefined,
+              userId: item.userId ? item.userId.trim() : undefined,
+              startTime: item.startTime,
+              endTime: item.endTime
+            };
+            try {
+              setBatchFetchProgress({ current: i + 1, total: validItems.length, device: item.deviceName || item.userId });
+              const result = await fetchWithRetry(itemBody);
+              if (result && result.hits && Array.isArray(result.hits)) {
+                allHits = [...allHits, ...result.hits];
+              }
+            } catch (err) {
+              console.error(`Failed to fetch batch item index ${i}`, err);
+            }
           }
+          setBatchFetchProgress(null);
         } else if (sourceTab === 'user') {
           const result = await fetchWithRetry({ ...baseBody, userIds });
           allHits = result.hits || [];
@@ -870,8 +1257,10 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
 
         if (batchMap && sourceTab === 'csv') {
           csvBatch.forEach(b => {
-            if (b.deviceName) batchMap.set(b.deviceName, b);
-            if (b.userId) batchMap.set(b.userId, b);
+            const dName = (b.deviceName || '').trim();
+            const uId = (b.userId || '').trim();
+            if (dName) batchMap.set(dName, { startTime: b.startTime, endTime: b.endTime });
+            if (uId) batchMap.set(uId, { startTime: b.startTime, endTime: b.endTime });
           });
         }
 
@@ -990,21 +1379,32 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
         const chunkFsrResults = await Promise.all(chunk.map(async (device) => {
           const info = chunkRecorderResults.find(r => r.devicename === device.devicename);
           if (!device.analysisStart || !device.analysisEnd || !info?.recorderId) {
-            return { devicename: device.devicename, fsrData: [], fsrProperties: undefined };
+            return { devicename: device.devicename, fsrData: [], fsrProperties: undefined, fsrSource: 'none' as const };
           }
           
           try {
             let fsrData = [];
+            let fsrSource: 'OpenObserve' | 'Production API' | 'none' = 'none';
             try {
-              const fsrResponse = await fetchWithRetry(`/api/fsr-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`);
+              const fsrResponse = await fetchWithRetry(`/api/fsr-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}&recorderId=${encodeURIComponent(info.recorderId)}`);
               if (fsrResponse && fsrResponse.ok) {
-                const rawData = await fsrResponse.json();
-                const safeRawData = Array.isArray(rawData) ? rawData : [];
-                fsrData = safeRawData.map((d: any) => ({
-                  ...d,
-                  FsrValue: d.fsr,
-                  unixTimestamp: d.time
-                }));
+                const json = await fsrResponse.json();
+                if (Array.isArray(json)) {
+                  fsrData = json.map((d: any) => ({
+                    ...d,
+                    FsrValue: d.fsr ?? d.FsrValue,
+                    unixTimestamp: d.time ?? d.unixTimestamp
+                  }));
+                  fsrSource = 'OpenObserve';
+                } else {
+                  const safeRawData = Array.isArray(json?.data) ? json.data : [];
+                  fsrData = safeRawData.map((d: any) => ({
+                    ...d,
+                    FsrValue: d.fsr ?? d.FsrValue,
+                    unixTimestamp: d.time ?? d.unixTimestamp
+                  }));
+                  fsrSource = json?.source === 'production_api' ? 'Production API' : (json?.source === 'openobserve' ? 'OpenObserve' : 'none');
+                }
               }
             } catch (e) {
               console.error(`Error fetching FSR data for ${device.devicename}`, e);
@@ -1033,11 +1433,11 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
               };
             });
 
-            return { devicename: device.devicename, fsrData: fsrDataWithOccupancy, fsrProperties: fsrProp };
+            return { devicename: device.devicename, fsrData: fsrDataWithOccupancy, fsrProperties: fsrProp, fsrSource };
           } catch (e) {
             console.error(`Error fetching FSR for ${device.devicename}`, e);
           }
-          return { devicename: device.devicename, fsrData: [], fsrProperties: undefined };
+          return { devicename: device.devicename, fsrData: [], fsrProperties: undefined, fsrSource: 'none' as const };
         }));
 
         // 3. Fetch Telemetry & Vitals for chunk
@@ -1045,7 +1445,7 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
           const info = chunkRecorderResults.find(r => r.devicename === device.devicename);
           const targetRecId = info?.recorderId || device.devicename;
           if (!device.analysisStart || !device.analysisEnd || !targetRecId) {
-            return { devicename: device.devicename, telemetry: null, operationalStatus: 'Inactive' as const };
+            return { devicename: device.devicename, telemetry: null, operationalStatus: 'Inactive' as const, vitalsSource: 'none' as const };
           }
 
           try {
@@ -1062,24 +1462,28 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
             const lastLog = pairLogs.length > 0 ? pairLogs[0] : null;
 
             let userRecords: UserRecord[] = [];
+            let vitalsSource: 'OpenObserve' | 'Production API' | 'none' = 'none';
             
             try {
               const vitalsResponse = await fetchWithRetry(`/api/vitals-analysis?deviceName=${device.devicename}&startTime=${device.analysisStart}&endTime=${device.analysisEnd}`);
               if (vitalsResponse && vitalsResponse.ok) {
                 const rawVitals = await vitalsResponse.json();
                 const safeRawVitals = Array.isArray(rawVitals) ? rawVitals : [];
-                userRecords = safeRawVitals.map((v: any) => ({
-                  Timestamp: v.time,
-                  HeartRate: v.HR === -1 ? null : v.HR,
-                  HeartRateConfidence: v.HRConf === -1 ? null : v.HRConf,
-                  BreathRate: v.BR === -1 ? null : v.BR,
-                  BreathRateConfidence: v.BRConf === -1 ? null : v.BRConf,
-                  BpDia: null,
-                  BpSys: null,
-                  SelectedHeartRate: v.HR === -1 ? null : v.HR,
-                  Spo2: null,
-                  UserId: stateAtEnd?.UserId || "unknown"
-                }));
+                if (safeRawVitals.length > 0) {
+                  vitalsSource = 'OpenObserve';
+                  userRecords = safeRawVitals.map((v: any) => ({
+                    Timestamp: v.time,
+                    HeartRate: v.HR === -1 ? null : v.HR,
+                    HeartRateConfidence: v.HRConf === -1 ? null : v.HRConf,
+                    BreathRate: v.BR === -1 ? null : v.BR,
+                    BreathRateConfidence: v.BRConf === -1 ? null : v.BRConf,
+                    BpDia: null,
+                    BpSys: null,
+                    SelectedHeartRate: v.HR === -1 ? null : v.HR,
+                    Spo2: null,
+                    UserId: stateAtEnd?.UserId || "unknown"
+                  }));
+                }
               }
             } catch (e) {
               console.error(`Error fetching OpenObserve vitals for ${device.devicename}`, e);
@@ -1092,6 +1496,9 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
               if (recordsResponse && recordsResponse.ok) {
                 const legacyRecords = await recordsResponse.json();
                 userRecords = Array.isArray(legacyRecords) ? legacyRecords : [];
+                if (userRecords.length > 0) {
+                  vitalsSource = 'Production API';
+                }
               }
             }
 
@@ -1113,18 +1520,20 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
               pairLogs: pairLogs,
               userRecords: filteredRecords,
               isLoading: false,
-              error: null
+              error: null,
+              vitalsSource
             };
 
             return {
               devicename: device.devicename,
               operationalStatus,
-              telemetry
+              telemetry,
+              vitalsSource
             };
           } catch (e) {
             console.error(`Error fetching telemetry for ${device.devicename}`, e);
           }
-          return { devicename: device.devicename, telemetry: null, operationalStatus: 'Inactive' as const };
+          return { devicename: device.devicename, telemetry: null, operationalStatus: 'Inactive' as const, vitalsSource: 'none' as const };
         }));
 
         // Update state incrementally per chunk
@@ -1144,9 +1553,11 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
             orgName: recInfo?.org || d.orgName,
             fsrData: fsrInfo?.fsrData || d.fsrData,
             fsrProperties: fsrInfo?.fsrProperties || d.fsrProperties,
+            fsrSource: fsrInfo?.fsrSource || d.fsrSource,
             telemetry: telemetryInfo?.telemetry || d.telemetry,
             deepDive: telemetryInfo?.telemetry || d.deepDive,
             operationalStatus: telemetryInfo?.operationalStatus || d.operationalStatus,
+            vitalsSource: telemetryInfo?.vitalsSource || d.vitalsSource,
             vitalCount: telemetryInfo?.telemetry ? telemetryInfo.telemetry.userRecords.length : d.vitalCount,
             isLoadingMeta: false
           };
@@ -1354,13 +1765,72 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
             </div>
           )}
           <button 
-            onClick={handleExportCSV}
-            disabled={data.length === 0}
-            className="flex items-center gap-2 px-3 py-2 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors text-xs font-bold"
+            onClick={() => setIsSmartRcaModalOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-lg transition-all text-xs font-bold shadow-sm shadow-emerald-600/20 cursor-pointer"
+            title="Launch Smart Issue RCA Tool"
           >
-            <Upload size={16} className="rotate-180" />
-            Export CSV
+            <Sparkles size={15} className="text-emerald-200" />
+            <span>Smart Issue RCA</span>
           </button>
+          <div className="relative">
+            <button 
+              onClick={() => setShowExportMenuTop(prev => !prev)}
+              disabled={data.length === 0}
+              className="flex items-center gap-1.5 px-3 py-2 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors text-xs font-bold cursor-pointer"
+              title="Export options for all analyzed devices"
+            >
+              <FileSpreadsheet size={16} />
+              <span>Export All</span>
+              <ChevronDown size={12} className="text-emerald-600 shrink-0" />
+            </button>
+
+            {showExportMenuTop && data.length > 0 && (
+              <div className="absolute right-0 mt-1.5 w-56 bg-white border border-zinc-200 rounded-xl shadow-xl z-50 p-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExportMenuTop(false);
+                    handleExportAll('excel');
+                  }}
+                  className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                >
+                  <FileSpreadsheet size={14} className="text-emerald-600 shrink-0" />
+                  <div>
+                    <div className="font-bold text-zinc-900">Excel Workbook (.xlsx)</div>
+                    <div className="text-[10px] text-zinc-400">Complete multi-tab dataset</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExportMenuTop(false);
+                    handleExportAll('csv');
+                  }}
+                  className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                >
+                  <FileText size={14} className="text-emerald-600 shrink-0" />
+                  <div>
+                    <div className="font-bold text-zinc-900">CSV Document (.csv)</div>
+                    <div className="text-[10px] text-zinc-400">Device inventory & key health metrics</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExportMenuTop(false);
+                    handleExportAll('json');
+                  }}
+                  className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                >
+                  <FileCode size={14} className="text-emerald-600 shrink-0" />
+                  <div>
+                    <div className="font-bold text-zinc-900">JSON Document (.json)</div>
+                    <div className="text-[10px] text-zinc-400">Device inventory & metrics JSON</div>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
           <button 
             onClick={() => setIsConfigOpen(true)}
             className="p-2 hover:bg-zinc-100 rounded-lg transition-colors text-zinc-500"
@@ -1382,10 +1852,10 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
 
       <main className="max-w-7xl mx-auto p-6 space-y-8">
         {data.length === 0 ? (
-          <div className="max-w-2xl mx-auto space-y-8 py-12">
+          <div className={cn("mx-auto space-y-8 py-12 transition-all duration-300", sourceTab === 'csv' ? "max-w-5xl" : "max-w-2xl")}>
             <div className="text-center space-y-2">
               <h2 className="text-3xl font-bold tracking-tight">Technical Analysis</h2>
-              <p className="text-zinc-500">Source devices by name, user ID mapping, or CSV batch.</p>
+              <p className="text-zinc-500">Source devices by name, user ID mapping, or interactive batch table with custom time windows.</p>
             </div>
 
             <Card className="overflow-hidden border-zinc-200 shadow-xl">
@@ -1394,7 +1864,7 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                 <div className="p-4 bg-zinc-50/50 rounded-2xl border border-zinc-100 flex gap-4">
                   <div className="flex-1">
                     <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 mb-2 block">
-                      Start Range (UTC)
+                      Default Start Range (UTC)
                     </label>
                     <input 
                       type="datetime-local"
@@ -1405,7 +1875,7 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                   </div>
                   <div className="flex-1">
                     <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 mb-2 block">
-                      End Range (UTC)
+                      Default End Range (UTC)
                     </label>
                     <input 
                       type="datetime-local"
@@ -1421,7 +1891,7 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                   {[
                     { id: 'device', label: 'Device Names', icon: <Database size={16} /> },
                     { id: 'user', label: 'User IDs', icon: <User size={16} /> },
-                    { id: 'csv', label: 'CSV Upload', icon: <FileText size={16} /> },
+                    { id: 'csv', label: 'Batch / CSV Table', icon: <FileSpreadsheet size={16} /> },
                   ].map((tab) => (
                     <button
                       key={tab.id}
@@ -1435,6 +1905,11 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                     >
                       {tab.icon}
                       {tab.label}
+                      {tab.id === 'csv' && csvBatch.length > 0 && (
+                        <span className="px-1.5 py-0.5 text-[10px] bg-emerald-100 text-emerald-800 font-bold rounded-full">
+                          {csvBatch.length}
+                        </span>
+                      )}
                     </button>
                   ))}
                 </div>
@@ -1491,47 +1966,338 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
 
                   {sourceTab === 'csv' && (
                     <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2 duration-300">
-                      <div className="flex justify-between items-center">
-                        <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 block">
-                          Batch File Process
-                        </label>
-                        <InfoIcon text="Upload a CSV with columns: devicename, start_time, end_time" />
-                      </div>
-                      <div 
-                        onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
-                        onDragLeave={() => setIsDragging(false)}
-                        onDrop={(e) => { e.preventDefault(); setIsDragging(false); handleFileUpload(e); }}
-                        className={cn(
-                          "border-2 border-dashed rounded-2xl h-36 flex flex-col items-center justify-center gap-2 transition-all cursor-pointer bg-zinc-50/30",
-                          isDragging ? "border-emerald-500 bg-emerald-50" : "border-zinc-200 hover:border-zinc-300",
-                          csvBatch.length > 0 && "border-emerald-500 bg-emerald-50/20"
-                        )}
-                        onClick={() => document.getElementById('csv-upload')?.click()}
-                      >
-                        <input id="csv-upload" type="file" accept=".csv" className="hidden" onChange={handleFileUpload} />
-                        <FileText className={cn("w-10 h-10", csvBatch.length > 0 ? "text-emerald-500" : "text-zinc-200")} />
-                        <div className="text-center px-4">
-                          <p className="text-sm font-bold">
-                            {csvBatch.length > 0 ? `${csvBatch.length} devices loaded` : "Click or drag CSV here"}
-                          </p>
-                          <p className="text-[10px] text-zinc-400 mt-1">Expected columns: devicename, start_time, end_time</p>
+                      {/* Top Action Toolbar */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-zinc-100">
+                        <div className="flex items-center gap-2">
+                          <label className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 block">
+                            Batch Device Table
+                          </label>
+                          <span className="px-2 py-0.5 bg-zinc-100 text-zinc-700 text-xs font-semibold rounded-md">
+                            {csvBatch.length} {csvBatch.length === 1 ? 'row' : 'rows'}
+                          </span>
+                          <InfoIcon text="Each row queries OpenObserve individually with its own specific UTC start and end time window." />
                         </div>
-                        {csvBatch.length > 0 && (
-                          <button 
-                            onClick={(e) => { e.stopPropagation(); setCsvBatch([]); }}
-                            className="mt-2 text-[10px] font-bold text-rose-500 hover:underline"
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <button
+                            onClick={() => handleAddBatchRow(1)}
+                            className="px-2.5 py-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                            title="Add a single new row"
                           >
-                            Clear Batch
+                            <Plus size={14} />
+                            Add Row
                           </button>
-                        )}
+                          <button
+                            onClick={() => handleAddBatchRow(5)}
+                            className="px-2.5 py-1.5 bg-zinc-100 text-zinc-700 hover:bg-zinc-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                            title="Add 5 empty rows"
+                          >
+                            <Plus size={14} />
+                            +5 Rows
+                          </button>
+                          <button
+                            onClick={() => setIsPasteModalOpen(true)}
+                            className="px-2.5 py-1.5 bg-zinc-100 text-zinc-700 hover:bg-zinc-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                            title="Paste from Excel or CSV"
+                          >
+                            <ClipboardList size={14} />
+                            Paste Data
+                          </button>
+                          <input
+                            id="csv-file-input"
+                            type="file"
+                            accept=".csv"
+                            className="hidden"
+                            onChange={handleFileUpload}
+                          />
+                          <button
+                            onClick={() => document.getElementById('csv-file-input')?.click()}
+                            className="px-2.5 py-1.5 bg-zinc-100 text-zinc-700 hover:bg-zinc-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                            title="Import CSV File"
+                          >
+                            <UploadCloud size={14} />
+                            Import CSV
+                          </button>
+                          {csvBatch.length > 0 && (
+                            <button
+                              onClick={handleApplyGlobalDatesToAllRows}
+                              className="px-2.5 py-1.5 bg-zinc-100 text-zinc-700 hover:bg-zinc-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                              title="Set all rows to start and end dates from the top card"
+                            >
+                              <Clock size={14} />
+                              Sync Times
+                            </button>
+                          )}
+                          <button
+                            onClick={handleDownloadTemplate}
+                            className="p-1.5 text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 rounded-lg text-xs transition-colors"
+                            title="Download CSV Template"
+                          >
+                            <Download size={15} />
+                          </button>
+                          {csvBatch.length === 0 && (
+                            <button
+                              onClick={handleLoadSampleBatch}
+                              className="px-2 py-1.5 text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
+                              title="Load 3 sample devices for testing"
+                            >
+                              <Sparkles size={14} />
+                              Load Samples
+                            </button>
+                          )}
+                          {csvBatch.length > 0 && (
+                            <button
+                              onClick={() => setCsvBatch([])}
+                              className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg text-xs transition-colors"
+                              title="Clear all rows"
+                            >
+                              <Trash2 size={15} />
+                            </button>
+                          )}
+                        </div>
                       </div>
+
+                      {/* Empty State / Dropzone */}
+                      {csvBatch.length === 0 ? (
+                        <div className="space-y-4">
+                          <div 
+                            onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+                            onDragLeave={() => setIsDragging(false)}
+                            onDrop={(e) => { e.preventDefault(); setIsDragging(false); handleFileUpload(e); }}
+                            className={cn(
+                              "border-2 border-dashed rounded-2xl h-36 flex flex-col items-center justify-center gap-2 transition-all cursor-pointer bg-zinc-50/30",
+                              isDragging ? "border-emerald-500 bg-emerald-50" : "border-zinc-200 hover:border-zinc-300"
+                            )}
+                            onClick={() => document.getElementById('csv-file-input')?.click()}
+                          >
+                            <FileText className="w-9 h-9 text-zinc-300" />
+                            <div className="text-center px-4">
+                              <p className="text-sm font-bold text-zinc-800">
+                                Drag & drop CSV here or click to browse
+                              </p>
+                              <p className="text-[11px] text-zinc-400 mt-0.5">
+                                Columns supported: <span className="font-mono text-zinc-600">devicename, start_time, end_time, userid</span>
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-center gap-3">
+                            <span className="text-xs text-zinc-400 font-medium">— or start with interactive table —</span>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <button
+                              onClick={() => handleAddBatchRow(3)}
+                              className="p-3 bg-zinc-50 hover:bg-zinc-100 border border-zinc-200/80 rounded-xl text-left transition-all group"
+                            >
+                              <div className="flex items-center gap-2 text-zinc-900 font-bold text-xs mb-1">
+                                <Plus size={14} className="text-emerald-600 group-hover:scale-110 transition-transform" />
+                                Add Manual Rows
+                              </div>
+                              <p className="text-[11px] text-zinc-500">Add blank editable rows directly in the UI.</p>
+                            </button>
+
+                            <button
+                              onClick={() => setIsPasteModalOpen(true)}
+                              className="p-3 bg-zinc-50 hover:bg-zinc-100 border border-zinc-200/80 rounded-xl text-left transition-all group"
+                            >
+                              <div className="flex items-center gap-2 text-zinc-900 font-bold text-xs mb-1">
+                                <ClipboardList size={14} className="text-blue-600 group-hover:scale-110 transition-transform" />
+                                Paste from Sheets
+                              </div>
+                              <p className="text-[11px] text-zinc-500">Copy table columns from Excel or Google Sheets.</p>
+                            </button>
+
+                            <button
+                              onClick={handleLoadSampleBatch}
+                              className="p-3 bg-zinc-50 hover:bg-zinc-100 border border-zinc-200/80 rounded-xl text-left transition-all group"
+                            >
+                              <div className="flex items-center gap-2 text-zinc-900 font-bold text-xs mb-1">
+                                <Sparkles size={14} className="text-purple-600 group-hover:scale-110 transition-transform" />
+                                Load Test Sample
+                              </div>
+                              <p className="text-[11px] text-zinc-500">Populate 3 devices with distinct time windows.</p>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        /* Interactive Table View */
+                        <div className="space-y-3">
+                          <div className="border border-zinc-200 rounded-xl overflow-hidden shadow-xs">
+                            <div className="max-h-[380px] overflow-y-auto overflow-x-auto">
+                              <table className="w-full text-left border-collapse min-w-[700px]">
+                                <thead className="bg-zinc-50/90 sticky top-0 z-10 border-b border-zinc-200 backdrop-blur-xs text-[11px] font-bold text-zinc-500 uppercase tracking-wider">
+                                  <tr>
+                                    <th className="py-2.5 px-3 w-10 text-center">#</th>
+                                    <th className="py-2.5 px-3 min-w-[160px]">Device Name</th>
+                                    <th className="py-2.5 px-3 min-w-[150px]">User ID (Optional)</th>
+                                    <th className="py-2.5 px-3 min-w-[180px]">Start Time (UTC)</th>
+                                    <th className="py-2.5 px-3 min-w-[180px]">End Time (UTC)</th>
+                                    <th className="py-2.5 px-3 w-20 text-center">Window</th>
+                                    <th className="py-2.5 px-3 w-24 text-right">Actions</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-zinc-100 text-xs">
+                                  {csvBatch.map((row, idx) => {
+                                    const durationStr = calculateDurationStr(row.startTime, row.endTime);
+                                    const isDurationInvalid = durationStr === 'Invalid';
+                                    const hasIdentifier = Boolean(row.deviceName.trim() || row.userId.trim());
+
+                                    return (
+                                      <tr 
+                                        key={row.id} 
+                                        className={cn(
+                                          "hover:bg-zinc-50/60 transition-colors group",
+                                          !hasIdentifier && "bg-amber-50/20"
+                                        )}
+                                      >
+                                        <td className="py-2 px-3 text-center text-[11px] font-mono text-zinc-400 select-none">
+                                          {idx + 1}
+                                        </td>
+                                        <td className="py-2 px-3">
+                                          <input
+                                            type="text"
+                                            value={row.deviceName}
+                                            onChange={(e) => handleUpdateBatchRow(row.id, 'deviceName', e.target.value)}
+                                            placeholder="e.g. DOZ-10078"
+                                            className={cn(
+                                              "w-full px-2.5 py-1.5 bg-white border rounded-lg text-xs font-mono font-medium focus:ring-1 focus:ring-emerald-500 outline-none transition-all",
+                                              !hasIdentifier ? "border-amber-300 bg-amber-50/10" : "border-zinc-200"
+                                            )}
+                                          />
+                                        </td>
+                                        <td className="py-2 px-3">
+                                          <input
+                                            type="text"
+                                            value={row.userId}
+                                            onChange={(e) => handleUpdateBatchRow(row.id, 'userId', e.target.value)}
+                                            placeholder="Optional UUID"
+                                            className="w-full px-2.5 py-1.5 bg-white border border-zinc-200 rounded-lg text-xs font-mono text-zinc-600 focus:ring-1 focus:ring-emerald-500 outline-none transition-all"
+                                          />
+                                        </td>
+                                        <td className="py-2 px-3">
+                                          <input
+                                            type="text"
+                                            value={row.startTimeStr}
+                                            onChange={(e) => handleUpdateBatchRow(row.id, 'startTimeStr', e.target.value)}
+                                            placeholder="YYYY-MM-DD HH:mm:ss"
+                                            className={cn(
+                                              "w-full px-2.5 py-1.5 bg-white border rounded-lg text-xs font-mono focus:ring-1 focus:ring-emerald-500 outline-none transition-all",
+                                              isDurationInvalid ? "border-rose-300 text-rose-700 bg-rose-50/20" : "border-zinc-200"
+                                            )}
+                                          />
+                                        </td>
+                                        <td className="py-2 px-3">
+                                          <input
+                                            type="text"
+                                            value={row.endTimeStr}
+                                            onChange={(e) => handleUpdateBatchRow(row.id, 'endTimeStr', e.target.value)}
+                                            placeholder="YYYY-MM-DD HH:mm:ss"
+                                            className={cn(
+                                              "w-full px-2.5 py-1.5 bg-white border rounded-lg text-xs font-mono focus:ring-1 focus:ring-emerald-500 outline-none transition-all",
+                                              isDurationInvalid ? "border-rose-300 text-rose-700 bg-rose-50/20" : "border-zinc-200"
+                                            )}
+                                          />
+                                        </td>
+                                        <td className="py-2 px-3 text-center">
+                                          <span className={cn(
+                                            "inline-block px-2 py-0.5 rounded-full text-[10px] font-bold font-mono",
+                                            isDurationInvalid 
+                                              ? "bg-rose-100 text-rose-700" 
+                                              : "bg-zinc-100 text-zinc-700"
+                                          )}>
+                                            {durationStr}
+                                          </span>
+                                        </td>
+                                        <td className="py-2 px-3 text-right">
+                                          <div className="flex items-center justify-end gap-1">
+                                            <button
+                                              onClick={() => handleSetRowToGlobal(row.id)}
+                                              className="p-1 text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 rounded transition-colors"
+                                              title="Reset row to global date range"
+                                            >
+                                              <Clock size={13} />
+                                            </button>
+                                            <button
+                                              onClick={() => handleDuplicateBatchRow(row)}
+                                              className="p-1 text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 rounded transition-colors"
+                                              title="Duplicate this row"
+                                            >
+                                              <Copy size={13} />
+                                            </button>
+                                            <button
+                                              onClick={() => handleRemoveBatchRow(row.id)}
+                                              className="p-1 text-zinc-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors"
+                                              title="Delete this row"
+                                            >
+                                              <Trash2 size={13} />
+                                            </button>
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+
+                          {/* Bottom Row Actions */}
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <div className="flex items-center gap-2">
+                              <button
+                                onClick={() => handleAddBatchRow(1)}
+                                className="px-3 py-1.5 bg-zinc-900 text-white hover:bg-black rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-xs"
+                              >
+                                <Plus size={14} />
+                                Add Row
+                              </button>
+                              <button
+                                onClick={() => handleAddBatchRow(5)}
+                                className="px-3 py-1.5 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                              >
+                                <Plus size={14} />
+                                +5 Rows
+                              </button>
+                              <button
+                                onClick={() => setIsPasteModalOpen(true)}
+                                className="px-3 py-1.5 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                              >
+                                <ClipboardList size={14} />
+                                Paste More
+                              </button>
+                            </div>
+                            <div className="text-[11px] text-zinc-500 font-medium">
+                              Ready: <span className="font-bold text-zinc-900">{csvBatch.filter(b => b.deviceName.trim() || b.userId.trim()).length}</span> of {csvBatch.length} devices configured
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
 
+                {/* Batch Progress Bar during Execution */}
+                {batchFetchProgress && (
+                  <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl animate-in fade-in duration-200 space-y-2">
+                    <div className="flex items-center justify-between text-xs font-bold text-emerald-900">
+                      <div className="flex items-center gap-2">
+                        <RefreshCw size={14} className="animate-spin text-emerald-600" />
+                        <span>Querying Device {batchFetchProgress.current} of {batchFetchProgress.total}</span>
+                      </div>
+                      <span className="font-mono">{batchFetchProgress.device}</span>
+                    </div>
+                    <div className="w-full bg-emerald-200/60 rounded-full h-2 overflow-hidden">
+                      <div 
+                        className="bg-emerald-600 h-2 rounded-full transition-all duration-300 ease-out"
+                        style={{ width: `${Math.round((batchFetchProgress.current / batchFetchProgress.total) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <button 
                   onClick={() => handleFetchData()}
-                  disabled={isLoading || (sourceTab === 'device' && deviceInput.trim() === '') || (sourceTab === 'user' && userInput.trim() === '') || (sourceTab === 'csv' && csvBatch.length === 0)}
+                  disabled={isLoading || (sourceTab === 'device' && deviceInput.trim() === '') || (sourceTab === 'user' && userInput.trim() === '') || (sourceTab === 'csv' && csvBatch.filter(b => b.deviceName.trim() || b.userId.trim()).length === 0)}
                   className={cn(
                     "w-full py-4 rounded-2xl font-bold flex items-center justify-center gap-2 transition-all shadow-xl mt-4",
                     isLoading 
@@ -1545,66 +2311,92 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                     <>
                       <Activity size={20} />
                       Analyze & Identify Issues
+                      {sourceTab === 'csv' && csvBatch.length > 0 && (
+                        <span className="text-xs bg-zinc-800 px-2 py-0.5 rounded-full text-zinc-300 font-normal">
+                          ({csvBatch.filter(b => b.deviceName.trim() || b.userId.trim()).length} individual runs)
+                        </span>
+                      )}
                     </>
                   )}
                 </button>
               </div>
             </Card>
+
+            {/* Quick Paste Modal Dialog */}
+            {isPasteModalOpen && (
+              <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+                <div className="bg-white rounded-2xl max-w-xl w-full p-6 space-y-4 shadow-2xl border border-zinc-100 animate-in fade-in zoom-in-95 duration-200">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <ClipboardList className="text-zinc-800" size={20} />
+                      <h3 className="font-bold text-lg text-zinc-900">Paste Table / CSV Data</h3>
+                    </div>
+                    <button 
+                      onClick={() => setIsPasteModalOpen(false)}
+                      className="p-1.5 text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 rounded-lg transition-colors"
+                    >
+                      <X size={18} />
+                    </button>
+                  </div>
+
+                  <p className="text-xs text-zinc-500">
+                    Paste raw lines copied from Excel, Google Sheets, or CSV files. Delimiters can be tabs, commas, or semicolons.
+                  </p>
+
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between text-[11px] text-zinc-400 font-mono">
+                      <span>Format: DeviceName, StartTime, EndTime, [UserId]</span>
+                      <span>UTC timestamps</span>
+                    </div>
+                    <textarea
+                      value={pasteInputText}
+                      onChange={(e) => setPasteInputText(e.target.value)}
+                      placeholder={`DOZ-10078\t2026-08-19 00:00:00\t2026-08-20 00:00:00\nDOZ-10110\t2026-08-18 12:00:00\t2026-08-19 12:00:00`}
+                      className="w-full h-44 px-3 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-mono focus:ring-2 focus:ring-emerald-500 outline-none transition-all resize-none"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between pt-2">
+                    <button
+                      onClick={() => {
+                        setPasteInputText(`DOZ-10078\t2026-08-19 00:00:00\t2026-08-20 00:00:00\nDOZ-10110\t2026-08-18 12:00:00\t2026-08-19 12:00:00\nDOZ-10188\t2026-08-17 00:00:00\t2026-08-20 00:00:00`);
+                      }}
+                      className="text-xs text-zinc-500 hover:text-zinc-900 font-medium hover:underline"
+                    >
+                      Fill Example Text
+                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => setIsPasteModalOpen(false)}
+                        className="px-3.5 py-2 text-zinc-600 hover:bg-zinc-100 rounded-xl text-xs font-semibold transition-colors"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        onClick={() => handlePasteData(pasteInputText, 'append')}
+                        disabled={!pasteInputText.trim()}
+                        className="px-4 py-2 bg-zinc-900 hover:bg-black disabled:bg-zinc-200 disabled:text-zinc-400 text-white rounded-xl text-xs font-semibold transition-colors shadow-xs"
+                      >
+                        Append to Table
+                      </button>
+                      <button
+                        onClick={() => handlePasteData(pasteInputText, 'replace')}
+                        disabled={!pasteInputText.trim()}
+                        className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-zinc-200 disabled:text-zinc-400 text-white rounded-xl text-xs font-semibold transition-colors shadow-xs"
+                      >
+                        Replace Table
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <>
             {/* Stats Grid */}
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-8 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <StatCard label="Total Devices" value={stats.totalDevices} icon={<Database size={20} />} />
-              <StatCard 
-                label="Low Confidence" 
-                value={stats.lowConfidenceDevices} 
-                icon={<AlertTriangle size={20} />} 
-                variant="purple" 
-                tooltip="Related to outside noise or resident not properly on bed."
-              />
-              <StatCard 
-                label="Low FSR (Not Occupied)" 
-                value={stats.lowFsrDevices} 
-                icon={<AlertTriangle size={20} />} 
-                variant="yellow" 
-                tooltip="Resident not on bed, incorrect placement, or threshold issues."
-              />
-              <StatCard 
-                label="No Compute Logs" 
-                value={stats.noLogsDevices} 
-                icon={<WifiOff size={20} />} 
-                variant="zinc" 
-                tooltip="No compute logs, sheet disconnected, or file stuck issue. May be due to no wifi, discharge, or powered off."
-              />
-              <StatCard 
-                label="No Logs Found" 
-                value={stats.noLogsFoundDevices} 
-                icon={<SearchX size={20} />} 
-                variant="orange" 
-                tooltip="Absolutely no logs (system or compute) found for this device in the selected window."
-              />
-              <StatCard 
-                label="Sheet Disconnected" 
-                value={stats.sheetDisconnectedDevices} 
-                icon={<WifiOff size={20} />} 
-                variant="red" 
-                tooltip="Primary reason. Field team needs to go and check connection."
-              />
-              <StatCard 
-                label="WiFi Disconnected" 
-                value={stats.wifiDisconnectedDevices} 
-                icon={<WifiOff size={20} />} 
-                variant="orange" 
-                tooltip="Device is disconnected from WiFi (NO_WIFI, NO_SETUP, WRONG_PASSWORD)."
-              />
-              <StatCard 
-                label="File Stuck" 
-                value={stats.fileStuckDevices} 
-                icon={<FileText size={20} />} 
-                variant="indigo" 
-                tooltip="Sheet is connected but pod is not sending data. Probably resetting the SD card will solve."
-              />
               <StatCard 
                 label="Active" 
                 value={stats.activeDevices} 
@@ -1691,6 +2483,66 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                          className="w-full pl-9 pr-3 py-1 bg-white border border-zinc-200 rounded-lg text-sm focus:ring-1 focus:ring-emerald-500 outline-none transition-all"
                        />
                      </div>
+
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setShowExportMenuBottom(prev => !prev)}
+                        className="flex items-center gap-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white rounded-lg text-xs font-bold shadow-xs transition-all whitespace-nowrap cursor-pointer"
+                        title="Export options for all analyzed devices"
+                      >
+                        <FileSpreadsheet size={13} />
+                        <span>Export All ({filteredData.length > 0 ? filteredData.length : data.length})</span>
+                        <ChevronDown size={11} className="text-emerald-100 shrink-0" />
+                      </button>
+
+                      {showExportMenuBottom && (
+                        <div className="absolute right-0 mt-1.5 w-56 bg-white border border-zinc-200 rounded-xl shadow-xl z-50 p-1 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowExportMenuBottom(false);
+                              handleExportAll('excel');
+                            }}
+                            className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                          >
+                            <FileSpreadsheet size={14} className="text-emerald-600 shrink-0" />
+                            <div>
+                              <div className="font-bold text-zinc-900">Excel Workbook (.xlsx)</div>
+                              <div className="text-[10px] text-zinc-400">Complete multi-tab dataset</div>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowExportMenuBottom(false);
+                              handleExportAll('csv');
+                            }}
+                            className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                          >
+                            <FileText size={14} className="text-emerald-600 shrink-0" />
+                            <div>
+                              <div className="font-bold text-zinc-900">CSV Document (.csv)</div>
+                              <div className="text-[10px] text-zinc-400">Device inventory & health metrics</div>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowExportMenuBottom(false);
+                              handleExportAll('json');
+                            }}
+                            className="w-full text-left px-3 py-2.5 hover:bg-emerald-50 text-zinc-800 rounded-lg flex items-center gap-2.5 font-medium transition-colors cursor-pointer"
+                          >
+                            <FileCode size={14} className="text-emerald-600 shrink-0" />
+                            <div>
+                              <div className="font-bold text-zinc-900">JSON Document (.json)</div>
+                              <div className="text-[10px] text-zinc-400">Device inventory & metrics JSON</div>
+                            </div>
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -1791,6 +2643,11 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                               Model: {device.model}
                             </div>
                           )}
+                          {device.fwVersion && (
+                            <div className="text-[10px] text-purple-600 font-medium font-mono flex items-center gap-1" title="Firmware Version">
+                              FW: {device.fwVersion}
+                            </div>
+                          )}
                           <div className="text-[10px] text-zinc-400">
                             Last Upload: {device.lastUploadTime ? formatInTimeZone(device.lastUploadTime * 1000, 'UTC', 'MMM d, HH:mm') : 'N/A'}
                           </div>
@@ -1825,7 +2682,7 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                                 const min = device.analysisStart || (device.events.length > 0 ? device.events[0].timestamp : 0);
                                 const max = device.analysisEnd || (device.events.length > 0 ? device.events[device.events.length - 1].timestamp : 0);
                                 const range = max - min || 1;
-                                const filteredEvents = device.events.length > 25 ? downsampleDataList(device.events, 25) : device.events;
+                                const filteredEvents = device.events.length > 25 ? eventPreservingDownsample(device.events, 25) : device.events;
                                 return filteredEvents.map((e, i) => (
                                   <div 
                                     key={i} 
@@ -1847,7 +2704,24 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                         </td>
                         <td className="px-6 py-4 border-b border-zinc-100">
                           <div className="w-40 h-8 bg-zinc-50 rounded border border-zinc-100 relative overflow-hidden flex items-center justify-center">
-                            <Sparkline data={device.fsrData} properties={device.fsrProperties} isLoading={device.isLoadingLogs || device.isLoadingMeta || device.fsrData === undefined} />
+                            {(() => {
+                              const cat = getDeviceCategory(device.devicename, device.model);
+                              const effectiveProps: FsrProperties = device.fsrProperties || {
+                                baseline: deviceThresholds[cat]?.fsrBaseline ?? 1024,
+                                threshold: deviceThresholds[cat]?.fsrThreshold ?? 874,
+                                occBaseline: 400,
+                                occDelta: 200,
+                                occMax: 1024,
+                                cutoff: (deviceThresholds[cat]?.fsrBaseline ?? 1024) - (deviceThresholds[cat]?.fsrThreshold ?? 874)
+                              };
+                              return (
+                                <Sparkline 
+                                  data={device.fsrData} 
+                                  properties={effectiveProps} 
+                                  isLoading={device.isLoadingLogs || device.isLoadingMeta || device.fsrData === undefined} 
+                                />
+                              );
+                            })()}
                           </div>
                         </td>
                         <td className="px-6 py-4 border-b border-zinc-100">
@@ -2089,20 +2963,29 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.9, y: 20 }}
               transition={{ type: 'spring', damping: 25, stiffness: 300 }}
-              className="w-full max-w-5xl max-h-[90vh] bg-white rounded-[32px] shadow-2xl overflow-y-auto"
+              className="w-full max-w-[1440px] max-h-[95vh] bg-white rounded-[32px] shadow-2xl overflow-y-auto"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="p-8">
-                <div className="flex justify-end sticky top-0 bg-white/80 backdrop-blur-md z-10 -m-8 p-8 mb-4">
+              <div className="p-5 sm:p-6">
+                <div className="flex justify-end sticky top-0 bg-white/90 backdrop-blur-md z-10 -mt-5 -ml-5 -mr-5 sm:-mt-6 sm:-ml-6 sm:-mr-6 pt-4 pb-2 px-5 sm:pt-5 sm:pb-3 sm:px-6 border-b border-zinc-100 mb-6">
                   <button 
                     onClick={() => setSelectedDevice(null)}
-                    className="p-2 hover:bg-zinc-100 rounded-full transition-colors"
+                    className="p-1.5 hover:bg-zinc-100 rounded-full transition-colors"
                   >
-                    <X size={24} />
+                    <X size={20} />
                   </button>
                 </div>
-                <div className="mt-8">
-                  <DeviceDetail device={selectedDevice} />
+                <div>
+                  <DeviceDetail 
+                    device={selectedDevice} 
+                    allDevices={data}
+                    analysisStart={Math.floor(new Date(startDateTime + 'Z').getTime() / 1000)}
+                    analysisEnd={Math.floor(new Date(endDateTime + 'Z').getTime() / 1000)}
+                    onUpdateDevice={(updatedDevice) => {
+                      setSelectedDevice(updatedDevice);
+                      setData(prev => prev.map(d => d.devicename === updatedDevice.devicename ? updatedDevice : d));
+                    }}
+                  />
                 </div>
               </div>
             </motion.div>
@@ -2313,6 +3196,60 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
                         />
                         <p className="text-[10px] text-zinc-400 leading-normal">Marks the device status as 'Offline' if no telemetry log timestamps are seen for this long.</p>
                       </div>
+
+                      <div className="pt-3 border-t border-zinc-200/60">
+                        <span className="text-[10px] font-black text-zinc-400 uppercase tracking-widest block mb-3">FSR Baseline & Threshold Calibration</span>
+                        
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          {/* FSR Baseline */}
+                          <div className="space-y-1.5 bg-white p-3 rounded-xl border border-zinc-200">
+                            <div className="flex justify-between items-center text-xs font-bold">
+                              <span className="text-zinc-700">FSR Baseline</span>
+                              <input 
+                                type="number"
+                                min="100"
+                                max="2048"
+                                value={deviceThresholds[selectedCat].fsrBaseline ?? 1024}
+                                onChange={(e) => updateDeviceCategoryThresholdField(selectedCat, 'fsrBaseline', Math.max(0, parseInt(e.target.value) || 0))}
+                                className="w-20 px-2 py-0.5 text-right font-mono text-xs border border-zinc-200 rounded bg-zinc-50 text-zinc-800 focus:ring-1 focus:ring-emerald-500 outline-none"
+                              />
+                            </div>
+                            <input
+                              type="range"
+                              min="200"
+                              max="1500"
+                              value={deviceThresholds[selectedCat].fsrBaseline ?? 1024}
+                              onChange={(e) => updateDeviceCategoryThresholdField(selectedCat, 'fsrBaseline', parseInt(e.target.value))}
+                              className="w-full h-1 bg-zinc-100 rounded-lg appearance-none cursor-pointer accent-zinc-800"
+                            />
+                            <p className="text-[9px] text-zinc-400 leading-tight">Unloaded piezo sensor raw ADC baseline (default: 1024)</p>
+                          </div>
+
+                          {/* FSR Threshold */}
+                          <div className="space-y-1.5 bg-white p-3 rounded-xl border border-zinc-200">
+                            <div className="flex justify-between items-center text-xs font-bold">
+                              <span className="text-zinc-700">FSR Threshold</span>
+                              <input 
+                                type="number"
+                                min="50"
+                                max="1500"
+                                value={deviceThresholds[selectedCat].fsrThreshold ?? 874}
+                                onChange={(e) => updateDeviceCategoryThresholdField(selectedCat, 'fsrThreshold', Math.max(0, parseInt(e.target.value) || 0))}
+                                className="w-20 px-2 py-0.5 text-right font-mono text-xs border border-zinc-200 rounded bg-zinc-50 text-zinc-800 focus:ring-1 focus:ring-emerald-500 outline-none"
+                              />
+                            </div>
+                            <input
+                              type="range"
+                              min="100"
+                              max="1200"
+                              value={deviceThresholds[selectedCat].fsrThreshold ?? 874}
+                              onChange={(e) => updateDeviceCategoryThresholdField(selectedCat, 'fsrThreshold', parseInt(e.target.value))}
+                              className="w-full h-1 bg-zinc-100 rounded-lg appearance-none cursor-pointer accent-zinc-800"
+                            />
+                            <p className="text-[9px] text-zinc-400 leading-tight">Offset delta from baseline. Cutoff = {((deviceThresholds[selectedCat].fsrBaseline ?? 1024) - (deviceThresholds[selectedCat].fsrThreshold ?? 874))}</p>
+                          </div>
+                        </div>
+                      </div>
                     </div>
 
                     <div className="mt-4 p-3 bg-zinc-50 border border-zinc-100 rounded-xl text-[10px] text-zinc-500 leading-relaxed">
@@ -2503,6 +3440,12 @@ export default function Dashboard({ onNavigateToFacility, initialDevices }: { on
           </div>
         )}
       </AnimatePresence>
+
+      {/* Global Smart Issue RCA Modal */}
+      <SmartIssueRCAModal
+        isOpen={isSmartRcaModalOpen}
+        onClose={() => setIsSmartRcaModalOpen(false)}
+      />
     </div>
   );
 }

@@ -1,0 +1,37 @@
+[
+  {
+    "id": "3d727b66-6353-4b4c-bad5-aca14142d5b9",
+    "name": "Monroe manor",
+    "city": "Missouri",
+    "state": "MO",
+    "timezone": "America/Chicago"
+  },
+  {
+    "id": "4bf5a209-becc-4beb-be69-1c6cf34e2894",
+    "name": "Vancrest of Holgate",
+    "city": "Ohio",
+    "state": "OH",
+    "timezone": "America/New_York"
+  },
+  {
+    "id": "bf5c0fa9-9154-4963-9771-a825a8b07f64",
+    "name": "Carillon SNF",
+    "city": "Lubbock",
+    "state": "TX",
+    "timezone": "America/Chicago"
+  },
+  {
+    "id": "fb5384fe-13e7-4898-b805-449459d27af2",
+    "name": "Legacies Nursing and Rehabilitation HOS",
+    "city": "Missouri",
+    "state": "MO",
+    "timezone": "America/Chicago"
+  },
+  {
+    "id": "03c7615b-057e-4708-be2d-793f226b4c8c",
+    "name": "Uvalde Nursing and Rehab",
+    "city": "Texas",
+    "state": "TX",
+    "timezone": "America/Chicago"
+  }
+]

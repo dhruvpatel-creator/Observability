@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import Dashboard from './components/Dashboard';
+import AiDashboard from './components/AiDashboard';
 import MasterInventory from './components/MasterInventory';
 import ActiveDashboard from './components/ActiveDashboard';
 import OrgsDashboard from './components/OrgsDashboard';
@@ -14,6 +15,7 @@ import EmailAlertsDashboard from './components/EmailAlertsDashboard';
 import Login from './components/Login';
 import OccupancyCalibrationDashboard from './components/OccupancyCalibrationDashboard';
 import LogsConsole from './components/LogsConsole';
+import OpenObserveDownloader from './components/OpenObserveDownloader';
 import { Database, LogOut, Building2, Terminal, BarChart3, Activity, Sliders, FileText, ShieldCheck } from 'lucide-react';
 import { auth, logActivity } from './lib/firebase';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
@@ -35,6 +37,8 @@ export default function App() {
   const isEmailAlertsActive = window.location.pathname === '/email-alerts';
   const isOccupancyActive = window.location.pathname === '/occupancy';
   const isLogsActive = window.location.pathname === '/logs';
+  const isDownloaderActive = window.location.pathname === '/downloader';
+  const isAiActive = window.location.pathname === '/ai';
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
@@ -154,6 +158,14 @@ export default function App() {
 
   if (isLogsActive) {
     return <LogsConsole onBack={() => { window.location.pathname = '/'; }} />;
+  }
+
+  if (isDownloaderActive) {
+    return <OpenObserveDownloader onBack={() => { window.location.pathname = '/'; }} />;
+  }
+
+  if (isAiActive) {
+    return <AiDashboard />;
   }
 
   if (view === 'inventory') {

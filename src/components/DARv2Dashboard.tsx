@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import ExecutiveDashboard from './ExecutiveDashboard';
+import BulkSyncModal from './BulkSyncModal';
 import { 
   ArrowLeft, 
   Activity, 
@@ -10,15 +10,15 @@ import {
   Database, 
   CheckCircle2, 
   XCircle, 
-  TrendingUp, 
+  Building2, 
   Cpu, 
-  BarChart2, 
-  Download, 
-  ExternalLink, 
+  ChevronDown, 
+  ChevronUp, 
+  ArrowRight,
   Zap,
   Filter,
   Check,
-  DollarSign
+  Download
 } from 'lucide-react';
 
 interface DARv2DashboardProps {
@@ -36,6 +36,9 @@ export interface DARHourlyRecord {
   paired: boolean;
   occupancy_baseline?: number;
   rca?: string;
+  facility_id?: string;
+  facility_name?: string;
+  model?: string;
   updated_at?: string;
 }
 
@@ -62,20 +65,80 @@ const PRESET_DEVICES = [
   "DOZ-5110"
 ];
 
-export default function DARv2Dashboard({ onBack }: DARv2DashboardProps) {
-  const [selectedDevice, setSelectedDevice] = useState<string>("DOZ-10078");
-  const [selectedDate, setSelectedDate] = useState<string>(
-    new Date().toISOString().split('T')[0]
-  );
-  const [selectedHour, setSelectedHour] = useState<string>("ALL");
-  const [records, setRecords] = useState<DARHourlyRecord[]>([]);
-  const [dbSummary, setDbSummary] = useState<DARSummaryItem[]>([]);
-  const [loading, setLoading] = useState<boolean>(false);
-  const [computing, setComputing] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<'executive' | 'table' | 'json' | 'summary'>('executive');
+interface DeviceSummary {
+  device_id: string;
+  model: string;
+  totalVitals: number;
+  totalOccupiedMins: number;
+  totalUploadMins: number;
+  isPaired: boolean;
+  isActive: boolean;
+  pairedBlocksCount: number;
+  activeBlocksCount: number;
+  rcaList: string[];
+}
 
-  // Load summary of SQLite database
+interface FacilitySummary {
+  facility_id: string;
+  facility_name: string;
+  devices: DeviceSummary[];
+  totalDevices: number;
+  pairedDevicesCount: number;
+  activeDevicesCount: number;
+  darRate: number;
+  avgVitals: number;
+  avgOccupiedHours: number;
+  avgUploadHours: number;
+}
+
+export default function DARv2Dashboard({ onBack }: DARv2DashboardProps) {
+  // Determine initial tab based on route pathname
+  const initialTab = useMemo(() => {
+    const path = window.location.pathname;
+    if (path === '/darhourly' || path === '/dar-hourly') {
+      return 'blocks';
+    }
+    return 'facilities';
+  }, []);
+
+  const [activeTab, setActiveTab] = useState<'facilities' | 'blocks'>(initialTab);
+  
+  // Date Selection (Defaults to yesterday)
+  const [selectedDate, setSelectedDate] = useState<string>(() => {
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    return yesterday.toISOString().split('T')[0];
+  });
+
+  const [selectedDevice, setSelectedDevice] = useState<string>("DOZ-10078");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  
+  // Data States
+  const [allDayRecords, setAllDayRecords] = useState<DARHourlyRecord[]>([]);
+  const [singleDeviceRecords, setSingleDeviceRecords] = useState<DARHourlyRecord[]>([]);
+  const [dbSummary, setDbSummary] = useState<DARSummaryItem[]>([]);
+  
+  // Loading & Execution States
+  const [loadingAll, setLoadingAll] = useState<boolean>(false);
+  const [loadingSingle, setLoadingSingle] = useState<boolean>(false);
+  const [recomputingSingle, setRecomputingSingle] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  
+  // Expanded Facility Accordion IDs
+  const [expandedFacilities, setExpandedFacilities] = useState<Set<string>>(new Set());
+  const [showBulkSyncModal, setShowBulkSyncModal] = useState<boolean>(false);
+
+  // Sync pathname with tab selection for clean browser compatibility
+  useEffect(() => {
+    const currentPath = window.location.pathname;
+    if (activeTab === 'blocks' && currentPath === '/dar') {
+      window.history.pushState(null, '', '/darhourly');
+    } else if (activeTab === 'facilities' && (currentPath === '/darhourly' || currentPath === '/dar-hourly')) {
+      window.history.pushState(null, '', '/dar');
+    }
+  }, [activeTab]);
+
+  // Load summary of SQLite database to populate device dropdown options and verify synced ranges
   const fetchSummary = async () => {
     try {
       const res = await fetch('/api/dar-v2/summary');
@@ -90,33 +153,51 @@ export default function DARv2Dashboard({ onBack }: DARv2DashboardProps) {
     }
   };
 
-  // Fetch hourly data for selected device and date
-  const fetchHourlyData = async (dev: string, dateStr: string) => {
-    if (!dev) return;
-    setLoading(true);
+  // Fetch all database records for the selected date to construct the Facility Summary
+  const fetchAllDateRecords = async (dateStr: string) => {
+    setLoadingAll(true);
     setError(null);
     try {
-      const res = await fetch(`/api/dar-v2/hourly?deviceName=${encodeURIComponent(dev)}&date=${encodeURIComponent(dateStr)}`);
+      const res = await fetch(`/api/dar-v2/hourly?date=${encodeURIComponent(dateStr)}&autoCompute=false`);
       const data = await res.json();
       if (res.ok && data.records) {
-        setRecords(data.records);
+        setAllDayRecords(data.records);
       } else {
-        setError(data.error || "Failed to load hourly records");
-        setRecords([]);
+        setAllDayRecords([]);
       }
     } catch (err: any) {
-      setError(err.message || "Network error loading records");
-      setRecords([]);
+      console.error("Error fetching day records:", err);
+      setAllDayRecords([]);
     } finally {
-      setLoading(false);
-      fetchSummary();
+      setLoadingAll(false);
     }
   };
 
-  // Re-compute / Force Run hourly DAR v2 for selected device and date
-  const handleRunComputation = async () => {
+  // Fetch hourly/block records for the selected device and date
+  const fetchSingleDeviceRecords = async (dev: string, dateStr: string) => {
+    if (!dev) return;
+    setLoadingSingle(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/dar-v2/hourly?deviceName=${encodeURIComponent(dev)}&date=${encodeURIComponent(dateStr)}&autoCompute=false`);
+      const data = await res.json();
+      if (res.ok && data.records) {
+        setSingleDeviceRecords(data.records);
+      } else {
+        setSingleDeviceRecords([]);
+      }
+    } catch (err: any) {
+      console.error("Error fetching single device records:", err);
+      setSingleDeviceRecords([]);
+    } finally {
+      setLoadingSingle(false);
+    }
+  };
+
+  // Re-run computation for a single device
+  const handleRecomputeSingle = async () => {
     if (!selectedDevice) return;
-    setComputing(true);
+    setRecomputingSingle(true);
     setError(null);
     try {
       const res = await fetch('/api/dar-v2/compute', {
@@ -129,128 +210,180 @@ export default function DARv2Dashboard({ onBack }: DARv2DashboardProps) {
       });
       const data = await res.json();
       if (res.ok && data.records) {
-        setRecords(data.records);
+        setSingleDeviceRecords(data.records);
+        fetchAllDateRecords(selectedDate);
+        fetchSummary();
       } else {
-        setError(data.error || "Failed to compute hourly DAR");
+        setError(data.error || "Failed to compute device DAR blocks");
       }
     } catch (err: any) {
-      setError(err.message || "Computation execution failed");
+      setError(err.message || "Computation process execution failed");
     } finally {
-      setComputing(false);
-      fetchSummary();
+      setRecomputingSingle(false);
     }
   };
+
+  // Load basic summaries and record sets
+  useEffect(() => {
+    fetchSummary();
+  }, []);
 
   useEffect(() => {
-    fetchHourlyData(selectedDevice, selectedDate);
-  }, [selectedDevice, selectedDate]);
+    fetchAllDateRecords(selectedDate);
+    if (activeTab === 'blocks') {
+      fetchSingleDeviceRecords(selectedDevice, selectedDate);
+    }
+  }, [selectedDate]);
 
-  // Filter records by hour if specific hour selected
-  const filteredRecords = useMemo(() => {
-    if (selectedHour === "ALL") return records;
-    const hr = parseInt(selectedHour, 10);
-    return records.filter(r => r.hour === hr);
-  }, [records, selectedHour]);
+  useEffect(() => {
+    if (activeTab === 'blocks') {
+      fetchSingleDeviceRecords(selectedDevice, selectedDate);
+    }
+  }, [selectedDevice, activeTab]);
 
-  // Aggregate KPI metrics
-  const metrics = useMemo(() => {
-    const totalHours = filteredRecords.length;
-    const totalVitals = filteredRecords.reduce((acc, r) => acc + (r.vital_count || 0), 0);
-    const totalOccupiedMins = filteredRecords.reduce((acc, r) => acc + (r.occupied_minutes || 0), 0);
-    const totalUploadMins = filteredRecords.reduce((acc, r) => acc + (r.upload_minutes || 0), 0);
-    const onlineHours = filteredRecords.filter(r => r.online).length;
-    const pairedHours = filteredRecords.filter(r => r.paired).length;
+  // Aggregate and group SQLite records by Facility
+  const facilitySummaries = useMemo<FacilitySummary[]>(() => {
+    const facilityMap: Record<string, {
+      facility_id: string;
+      facility_name: string;
+      deviceMap: Record<string, DeviceSummary>;
+    }> = {};
 
-    return {
-      totalHours,
-      totalVitals,
-      totalOccupiedMins: Math.round(totalOccupiedMins * 10) / 10,
-      totalUploadMins: Math.round(totalUploadMins * 10) / 10,
-      occupiedHoursRatio: totalHours > 0 ? (totalOccupiedMins / (totalHours * 60)) * 100 : 0,
-      uploadHoursRatio: totalHours > 0 ? (totalUploadMins / (totalHours * 60)) * 100 : 0,
-      onlineRatio: totalHours > 0 ? (onlineHours / totalHours) * 100 : 0,
-      pairedRatio: totalHours > 0 ? (pairedHours / totalHours) * 100 : 0
-    };
-  }, [filteredRecords]);
+    allDayRecords.forEach((r) => {
+      const fId = r.facility_id || "UNKNOWN_FACILITY";
+      const fName = r.facility_name || "Unassigned Facility";
 
-  // Helper to render Primary Issue / RCA badge
-  const renderRcaBadge = (rcaCode?: string) => {
-    const code = rcaCode || 'NO_ISSUE';
-    switch (code) {
-      case 'NO_ISSUE':
-        return (
-          <span className="inline-flex items-center gap-1 bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-            <CheckCircle2 className="w-3 h-3 text-emerald-400" /> No Issue
-          </span>
-        );
-      case 'UNPAIRED':
-        return (
-          <span className="inline-flex items-center gap-1 bg-rose-500/15 text-rose-300 border border-rose-500/40 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-            <XCircle className="w-3 h-3 text-rose-400" /> Unpaired
-          </span>
-        );
-      case 'DEVICE_OFFLINE':
-        return (
-          <span className="inline-flex items-center gap-1 bg-red-500/15 text-red-300 border border-red-500/40 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-            <XCircle className="w-3 h-3 text-red-400" /> Device Offline
-          </span>
-        );
-      case 'INTERMITTENT_CONNECTIVITY':
-        return (
-          <span className="inline-flex items-center gap-1 bg-amber-500/15 text-amber-300 border border-amber-500/40 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-            <Activity className="w-3 h-3 text-amber-400" /> Intermittent Conn
-          </span>
-        );
-      case 'BED_UNOCCUPIED':
-        return (
-          <span className="inline-flex items-center gap-1 bg-slate-800 text-slate-400 border border-slate-700 text-[11px] font-medium px-2.5 py-0.5 rounded-full">
-            Bed Unoccupied
-          </span>
-        );
-      case 'LOW_CONFIDENCE_VITALS':
-        return (
-          <span className="inline-flex items-center gap-1 bg-purple-500/15 text-purple-300 border border-purple-500/40 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-            Low Conf Vitals
-          </span>
-        );
-      case 'NO_VITALS_COMPUTED':
-        return (
-          <span className="inline-flex items-center gap-1 bg-orange-500/15 text-orange-300 border border-orange-500/40 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-            No Vitals
-          </span>
-        );
-      case 'SPARSE_VITALS':
-        return (
-          <span className="inline-flex items-center gap-1 bg-yellow-500/15 text-yellow-300 border border-yellow-500/40 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-            Sparse Vitals
-          </span>
-        );
-      default:
-        return (
-          <span className="inline-flex items-center gap-1 bg-slate-800 text-slate-300 border border-slate-700 text-[11px] px-2.5 py-0.5 rounded-full font-mono">
-            {code}
-          </span>
-        );
+      if (!facilityMap[fName]) {
+        facilityMap[fName] = {
+          facility_id: fId,
+          facility_name: fName,
+          deviceMap: {}
+        };
+      }
+
+      const devMap = facilityMap[fName].deviceMap;
+      const dId = r.device_id;
+
+      if (!devMap[dId]) {
+        devMap[dId] = {
+          device_id: dId,
+          model: r.model || (dId.includes('100') ? 'Dozee Pod v2' : 'Dozee Pod Pro'),
+          totalVitals: 0,
+          totalOccupiedMins: 0,
+          totalUploadMins: 0,
+          isPaired: false,
+          isActive: false,
+          pairedBlocksCount: 0,
+          activeBlocksCount: 0,
+          rcaList: []
+        };
+      }
+
+      const dev = devMap[dId];
+      dev.totalVitals += r.vital_count || 0;
+      dev.totalOccupiedMins += r.occupied_minutes || 0;
+      dev.totalUploadMins += r.upload_minutes || 0;
+      if (r.paired) {
+        dev.isPaired = true;
+        dev.pairedBlocksCount++;
+      }
+      if (r.online) {
+        dev.isActive = true;
+        dev.activeBlocksCount++;
+      }
+      if (r.rca && r.rca !== 'NO_ISSUE' && !dev.rcaList.includes(r.rca)) {
+        dev.rcaList.push(r.rca);
+      }
+    });
+
+    return Object.values(facilityMap).map((fac) => {
+      const devices = Object.values(fac.deviceMap);
+      const totalDevices = devices.length;
+      const pairedDevicesCount = devices.filter(d => d.isPaired).length;
+      const activeDevicesCount = devices.filter(d => d.isActive).length;
+
+      const darRate = pairedDevicesCount > 0 ? (activeDevicesCount / pairedDevicesCount) * 100 : 0;
+
+      const avgVitals = totalDevices > 0 ? devices.reduce((sum, d) => sum + d.totalVitals, 0) / totalDevices : 0;
+      const avgOccupiedHours = totalDevices > 0 ? (devices.reduce((sum, d) => sum + d.totalOccupiedMins, 0) / totalDevices) / 60 : 0;
+      const avgUploadHours = totalDevices > 0 ? (devices.reduce((sum, d) => sum + d.totalUploadMins, 0) / totalDevices) / 60 : 0;
+
+      return {
+        facility_id: fac.facility_id,
+        facility_name: fac.facility_name,
+        devices,
+        totalDevices,
+        pairedDevicesCount,
+        activeDevicesCount,
+        darRate,
+        avgVitals,
+        avgOccupiedHours,
+        avgUploadHours
+      };
+    }).sort((a, b) => b.darRate - a.darRate);
+  }, [allDayRecords]);
+
+  // Extract list of all unique devices recorded in database to provide friendly selector search
+  const availableDevices = useMemo(() => {
+    const devs = new Set<string>();
+    dbSummary.forEach(s => {
+      if (s.device_id) devs.add(s.device_id);
+    });
+    PRESET_DEVICES.forEach(d => devs.add(d));
+    return Array.from(devs).sort();
+  }, [dbSummary]);
+
+  // Toggle Facility Expansion Accordion
+  const toggleFacilityExpand = (name: string) => {
+    const next = new Set(expandedFacilities);
+    if (next.has(name)) {
+      next.delete(name);
+    } else {
+      next.add(name);
+    }
+    setExpandedFacilities(next);
+  };
+
+  // Expand All / Collapse All facilities
+  const handleToggleAllFacilities = () => {
+    if (expandedFacilities.size === facilitySummaries.length) {
+      setExpandedFacilities(new Set());
+    } else {
+      setExpandedFacilities(new Set(facilitySummaries.map(f => f.facility_name)));
     }
   };
 
-  // Download CSV
+  // Switch to block inspector for a selected device directly from the facility sub-list
+  const inspectDeviceBlocks = (devId: string) => {
+    setSelectedDevice(devId);
+    setActiveTab('blocks');
+  };
+
+  // Filter facilities by search query
+  const filteredFacilities = useMemo(() => {
+    if (!searchQuery.trim()) return facilitySummaries;
+    const query = searchQuery.toLowerCase();
+    return facilitySummaries.filter(fac => 
+      fac.facility_name.toLowerCase().includes(query) || 
+      fac.devices.some(d => d.device_id.toLowerCase().includes(query))
+    );
+  }, [facilitySummaries, searchQuery]);
+
+  // Download simple aggregate report for the day
   const handleExportCSV = () => {
-    if (records.length === 0) return;
-    const headers = ["device_id", "date", "hour", "vital_count", "occupied_minutes", "upload_minutes", "online", "paired", "rca", "updated_at"];
+    if (facilitySummaries.length === 0) return;
+    const headers = ["Facility Name", "Total Devices", "Paired Devices", "Active Devices", "DAR Rate %", "Avg Vitals Computed", "Avg Occupancy Hours", "Avg Upload Hours"];
     const csvRows = [
       headers.join(","),
-      ...records.map(r => [
-        r.device_id,
-        r.date,
-        r.hour,
-        r.vital_count,
-        r.occupied_minutes,
-        r.upload_minutes,
-        r.online ? "True" : "False",
-        r.paired ? "True" : "False",
-        r.rca || "NO_ISSUE",
-        r.updated_at || ""
+      ...facilitySummaries.map(f => [
+        `"${f.facility_name}"`,
+        f.totalDevices,
+        f.pairedDevicesCount,
+        f.activeDevicesCount,
+        f.darRate.toFixed(1),
+        Math.round(f.avgVitals),
+        f.avgOccupiedHours.toFixed(2),
+        f.avgUploadHours.toFixed(2)
       ].join(","))
     ];
 
@@ -258,459 +391,627 @@ export default function DARv2Dashboard({ onBack }: DARv2DashboardProps) {
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `DAR_v2_Hourly_${selectedDevice}_${selectedDate}.csv`;
+    a.download = `Facility_DAR_Summary_${selectedDate}.csv`;
     a.click();
+  };
+
+  // Helper to render simple, beautiful diagnostic badge for root causes
+  const renderSimpleRcaBadge = (rcaCode?: string) => {
+    const code = rcaCode || 'NO_ISSUE';
+    switch (code) {
+      case 'NO_ISSUE':
+        return (
+          <span className="inline-flex items-center gap-1 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-[10px] font-bold px-2 py-0.5 rounded-md">
+            No Issue
+          </span>
+        );
+      case 'UNPAIRED':
+        return (
+          <span className="inline-flex items-center gap-1 bg-rose-500/15 text-rose-300 border border-rose-500/20 text-[10px] font-bold px-2 py-0.5 rounded-md">
+            Unpaired
+          </span>
+        );
+      case 'DEVICE_OFFLINE':
+        return (
+          <span className="inline-flex items-center gap-1 bg-red-500/15 text-red-300 border border-red-500/20 text-[10px] font-bold px-2 py-0.5 rounded-md">
+            Device Offline
+          </span>
+        );
+      case 'INTERMITTENT_CONNECTIVITY':
+        return (
+          <span className="inline-flex items-center gap-1 bg-amber-500/15 text-amber-300 border border-amber-500/20 text-[10px] font-bold px-2 py-0.5 rounded-md">
+            Intermittent Conn
+          </span>
+        );
+      case 'BED_UNOCCUPIED':
+        return (
+          <span className="inline-flex items-center gap-1 bg-slate-800 text-slate-400 border border-slate-700 text-[10px] px-2 py-0.5 rounded-md">
+            Bed Unoccupied
+          </span>
+        );
+      case 'LOW_CONFIDENCE_VITALS':
+        return (
+          <span className="inline-flex items-center gap-1 bg-purple-500/15 text-purple-300 border border-purple-500/20 text-[10px] font-bold px-2 py-0.5 rounded-md">
+            Low Conf Vitals
+          </span>
+        );
+      case 'NO_VITALS_COMPUTED':
+        return (
+          <span className="inline-flex items-center gap-1 bg-orange-500/15 text-orange-300 border border-orange-500/20 text-[10px] font-bold px-2 py-0.5 rounded-md">
+            No Vitals
+          </span>
+        );
+      case 'SPARSE_VITALS':
+        return (
+          <span className="inline-flex items-center gap-1 bg-yellow-500/15 text-yellow-300 border border-yellow-500/20 text-[10px] font-bold px-2 py-0.5 rounded-md">
+            Sparse Vitals
+          </span>
+        );
+      default:
+        return (
+          <span className="inline-flex items-center gap-1 bg-slate-800 text-slate-300 border border-slate-700 text-[10px] px-2 py-0.5 rounded-md font-mono">
+            {code}
+          </span>
+        );
+    }
   };
 
   return (
     <div className="min-h-screen bg-slate-900 text-slate-100 flex flex-col font-sans">
-      {/* Top Header Navigation */}
-      <header className="bg-slate-800/90 border-b border-slate-700/80 sticky top-0 z-50 backdrop-blur-md px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
+      
+      {/* Super Simple Navigation Header */}
+      <header className="bg-slate-800/90 border-b border-slate-700 sticky top-0 z-50 backdrop-blur px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
           <button
             onClick={onBack}
-            className="bg-slate-700 hover:bg-slate-600 text-slate-200 p-2.5 rounded-xl transition-all flex items-center justify-center border border-slate-600"
+            className="bg-slate-700 hover:bg-slate-650 text-slate-300 p-2 rounded-xl border border-slate-600 transition"
             title="Back to Hub"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
           <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-xl font-bold text-white tracking-tight flex items-center gap-2">
-                <Activity className="w-6 h-6 text-cyan-400" />
-                Device Activity Rate (DAR) Engine v2
-              </h1>
-              <span className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 text-xs font-bold px-2.5 py-0.5 rounded-full">
-                Hourly Granularity
-              </span>
-            </div>
-            <p className="text-xs text-slate-400 mt-0.5">
-              24-Hour DB Persisted Analytical Runs (Confident Vitals, FSR Occupancy & Upload Minutes)
+            <h1 className="text-lg font-extrabold text-white tracking-tight flex items-center gap-2">
+              <Activity className="w-5 h-5 text-cyan-400" />
+              Device Activity Rate (DAR) Dashboard
+            </h1>
+            <p className="text-xs text-slate-400">
+              Clean, automated 6-Hour window activity audits by Facility and Device
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        {/* Global Nav Toggles & Sync Actions */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center bg-slate-950 border border-slate-750 rounded-xl p-1 text-xs">
+            <button
+              onClick={() => setActiveTab('facilities')}
+              className={`px-3 py-1.5 rounded-lg font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'facilities' ? 'bg-cyan-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Building2 className="w-3.5 h-3.5" />
+              Facility DAR Summary
+            </button>
+            <button
+              onClick={() => setActiveTab('blocks')}
+              className={`px-3 py-1.5 rounded-lg font-bold transition flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'blocks' ? 'bg-cyan-600 text-white shadow' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5" />
+              Device 6-Hour Blocks
+            </button>
+          </div>
+
           <button
-            onClick={() => setViewMode('executive')}
-            className={`text-xs font-semibold px-4 py-2 rounded-lg transition-all border flex items-center gap-2 cursor-pointer ${
-              viewMode === 'executive'
-                ? 'bg-emerald-600 text-white border-emerald-500 shadow-md font-bold'
-                : 'bg-slate-700 hover:bg-slate-600 text-slate-200 border-slate-600'
-            }`}
+            onClick={() => setShowBulkSyncModal(true)}
+            className="bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs font-bold px-3 py-2 rounded-lg transition border border-slate-600 flex items-center gap-1.5"
+            title="Manually ingest telemetry ranges"
           >
-            <DollarSign className="w-4 h-4 text-emerald-400" />
-            Executive Dashboard
-          </button>
-          <button
-            onClick={() => setViewMode('table')}
-            className={`text-xs font-semibold px-4 py-2 rounded-lg transition-all border flex items-center gap-2 cursor-pointer ${
-              viewMode === 'table' || viewMode === 'json'
-                ? 'bg-cyan-600 text-white border-cyan-500 shadow-md font-bold'
-                : 'bg-slate-700 hover:bg-slate-600 text-slate-200 border-slate-600'
-            }`}
-          >
-            <Activity className="w-4 h-4 text-cyan-400" />
-            Hourly Data Table
-          </button>
-          <button
-            onClick={() => { window.location.pathname = '/darv1'; }}
-            className="bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs font-semibold px-3 py-2 rounded-lg transition-all border border-slate-600 flex items-center gap-1.5"
-          >
-            <Clock className="w-3.5 h-3.5 text-amber-400" />
-            DAR v1
-          </button>
-          <button
-            onClick={onBack}
-            className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold px-3 py-2 rounded-lg transition-all border border-slate-700"
-          >
-            ← Main Hub
+            <Database className="w-3.5 h-3.5 text-cyan-400" />
+            Bulk Ingest Sync
           </button>
         </div>
       </header>
 
-      {viewMode === 'executive' ? (
-        <ExecutiveDashboard onBack={onBack} />
-      ) : (
-      <main className="flex-1 max-w-7xl w-full mx-auto p-6 space-y-6">
-        {/* Filter Controls Card */}
-        <div className="bg-slate-800/80 border border-slate-700/80 rounded-2xl p-6 shadow-xl backdrop-blur-sm">
-          <div className="flex flex-wrap items-center justify-between gap-4 mb-5 border-b border-slate-700/60 pb-4">
-            <div className="flex items-center gap-2">
-              <Filter className="w-5 h-5 text-cyan-400" />
-              <h2 className="text-base font-bold text-slate-100">Hourly DAR Run Configuration</h2>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => setViewMode(viewMode === 'table' ? 'json' : 'table')}
-                className="text-xs bg-slate-700 hover:bg-slate-600 text-slate-200 px-3 py-1.5 rounded-lg border border-slate-600 transition-all"
-              >
-                {viewMode === 'table' ? 'View JSON Raw Schema' : 'View Data Table'}
-              </button>
-              <button
-                onClick={() => setViewMode('summary')}
-                className={`text-xs px-3 py-1.5 rounded-lg border transition-all ${
-                  viewMode === 'summary'
-                    ? 'bg-cyan-600 text-white border-cyan-500 font-bold'
-                    : 'bg-slate-700 text-slate-200 border-slate-600 hover:bg-slate-600'
-                }`}
-              >
-                Database Runs History
-              </button>
-            </div>
-          </div>
+      {/* Main Container */}
+      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
 
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
-            {/* Device Number Input */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                Device ID / Name
-              </label>
-              <div className="relative">
-                <input
-                  type="text"
-                  value={selectedDevice}
-                  onChange={(e) => setSelectedDevice(e.target.value.toUpperCase())}
-                  placeholder="e.g. DOZ-10078"
-                  className="w-full bg-slate-900/90 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 font-mono font-semibold"
-                />
-              </div>
-            </div>
-
-            {/* Date Selection */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                Target Date (UTC)
-              </label>
+        {/* Filter Toolbar */}
+        <div className="bg-slate-800/80 border border-slate-700/60 rounded-2xl p-4 flex flex-col md:flex-row items-center justify-between gap-4 shadow-lg backdrop-blur-sm">
+          <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
+            {/* Target Date Picker */}
+            <div className="flex items-center gap-2 bg-slate-950 border border-slate-750 rounded-xl px-3 py-2 text-sm w-full sm:w-auto">
+              <Calendar className="w-4 h-4 text-cyan-400" />
+              <span className="text-slate-400 text-xs">Date:</span>
               <input
                 type="date"
                 value={selectedDate}
                 onChange={(e) => setSelectedDate(e.target.value)}
-                className="w-full bg-slate-900/90 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 font-mono"
+                className="bg-transparent text-white focus:outline-none font-mono text-xs w-full sm:w-auto cursor-pointer"
               />
             </div>
 
-            {/* Hour Filter */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                Hour Filter
-              </label>
-              <select
-                value={selectedHour}
-                onChange={(e) => setSelectedHour(e.target.value)}
-                className="w-full bg-slate-900/90 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-slate-100 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 font-mono"
-              >
-                <option value="ALL">All 24 Hours (0 - 23)</option>
-                {Array.from({ length: 24 }, (_, i) => (
-                  <option key={i} value={i}>
-                    Hour {i.toString().padStart(2, '0')}:00 UTC
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Action Buttons */}
-            <div className="flex items-center gap-2">
+            {/* Quick Presets for dates */}
+            <div className="hidden sm:flex items-center gap-1 text-xs">
               <button
-                onClick={() => fetchHourlyData(selectedDevice, selectedDate)}
-                disabled={loading || computing}
-                className="flex-1 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-slate-200 py-2.5 px-4 rounded-xl text-xs font-bold border border-slate-600 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                onClick={() => {
+                  const yesterday = new Date();
+                  yesterday.setDate(yesterday.getDate() - 1);
+                  setSelectedDate(yesterday.toISOString().split('T')[0]);
+                }}
+                className="px-2.5 py-1 bg-slate-900 border border-slate-750 hover:bg-slate-800 rounded text-[11px] font-medium"
               >
-                <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
-                Fetch DB
+                Yesterday
               </button>
-
               <button
-                onClick={handleRunComputation}
-                disabled={loading || computing}
-                className="flex-1 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white py-2.5 px-4 rounded-xl text-xs font-bold border border-cyan-400 shadow-lg shadow-cyan-950 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                onClick={() => {
+                  const today = new Date();
+                  setSelectedDate(today.toISOString().split('T')[0]);
+                }}
+                className="px-2.5 py-1 bg-slate-900 border border-slate-750 hover:bg-slate-800 rounded text-[11px] font-medium"
               >
-                <Zap className={`w-4 h-4 ${computing ? 'animate-bounce text-yellow-300' : ''}`} />
-                {computing ? 'Computing...' : 'Run DAR v2'}
+                Today
               </button>
             </div>
           </div>
 
-          {/* Quick Preset Buttons */}
-          <div className="mt-4 pt-3 border-t border-slate-700/50 flex flex-wrap items-center gap-2">
-            <span className="text-xs text-slate-400 font-medium mr-1">Quick Presets:</span>
-            {PRESET_DEVICES.map(dev => (
-              <button
-                key={dev}
-                onClick={() => setSelectedDevice(dev)}
-                className={`text-xs px-2.5 py-1 rounded-lg font-mono font-medium border transition-all ${
-                  selectedDevice === dev
-                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/60 font-bold'
-                    : 'bg-slate-900/60 text-slate-400 border-slate-700 hover:text-slate-200 hover:border-slate-600'
-                }`}
-              >
-                {dev}
-              </button>
-            ))}
-          </div>
-        </div>
+          {/* Tab Specific Extra Filter / Button */}
+          <div className="w-full md:w-auto flex items-center gap-3 justify-end">
+            {activeTab === 'facilities' ? (
+              <>
+                {/* Search Bar */}
+                <div className="relative w-full sm:w-60">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search Facility or Device ID..."
+                    className="w-full bg-slate-950 border border-slate-750 rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
 
-        {error && (
-          <div className="bg-red-950/60 border border-red-500/50 text-red-200 p-4 rounded-xl text-sm flex items-center gap-3">
-            <XCircle className="w-5 h-5 text-red-400 flex-shrink-0" />
-            <div>
-              <p className="font-bold">Execution Error</p>
-              <p className="text-xs text-red-300">{error}</p>
-            </div>
-          </div>
-        )}
-
-        {/* Aggregate KPI Summary Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-          <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-4 shadow-md">
-            <p className="text-xs font-medium text-slate-400">Total Confident Vitals</p>
-            <p className="text-2xl font-black text-emerald-400 mt-1 font-mono">
-              {metrics.totalVitals.toLocaleString()}
-            </p>
-            <p className="text-[11px] text-slate-500 mt-1">HR & BR confident records</p>
-          </div>
-
-          <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-4 shadow-md">
-            <p className="text-xs font-medium text-slate-400">Occupied Minutes</p>
-            <p className="text-2xl font-black text-cyan-400 mt-1 font-mono">
-              {metrics.totalOccupiedMins} <span className="text-xs font-normal text-slate-400">min</span>
-            </p>
-            <p className="text-[11px] text-slate-500 mt-1">
-              FSR &gt;= baseline ({metrics.occupiedHoursRatio.toFixed(1)}% of time)
-            </p>
-          </div>
-
-          <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-4 shadow-md">
-            <p className="text-xs font-medium text-slate-400">Upload Minutes</p>
-            <p className="text-2xl font-black text-indigo-400 mt-1 font-mono">
-              {metrics.totalUploadMins} <span className="text-xs font-normal text-slate-400">min</span>
-            </p>
-            <p className="text-[11px] text-slate-500 mt-1">
-              FSR telemetry logged ({metrics.uploadHoursRatio.toFixed(1)}% of time)
-            </p>
-          </div>
-
-          <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-4 shadow-md">
-            <p className="text-xs font-medium text-slate-400">Online Hours Ratio</p>
-            <p className={`text-2xl font-black mt-1 font-mono ${
-              metrics.onlineRatio > 70 ? 'text-emerald-400' : 'text-amber-400'
-            }`}>
-              {metrics.onlineRatio.toFixed(1)}%
-            </p>
-            <p className="text-[11px] text-slate-500 mt-1">
-              Active telemetry hours
-            </p>
-          </div>
-
-          <div className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-4 shadow-md">
-            <p className="text-xs font-medium text-slate-400">Paired Hours Ratio</p>
-            <p className={`text-2xl font-black mt-1 font-mono ${
-              metrics.pairedRatio > 70 ? 'text-purple-400' : 'text-slate-400'
-            }`}>
-              {metrics.pairedRatio.toFixed(1)}%
-            </p>
-            <p className="text-[11px] text-slate-500 mt-1">
-              Bed/Patient paired state
-            </p>
-          </div>
-        </div>
-
-        {/* View mode switcher rendering */}
-        {viewMode === 'summary' && (
-          <div className="bg-slate-800/80 border border-slate-700/80 rounded-2xl p-6 shadow-xl">
-            <h3 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
-              <Database className="w-5 h-5 text-cyan-400" />
-              SQLite Database Summary (`dar_v2_hourly`)
-            </h3>
-            {dbSummary.length === 0 ? (
-              <p className="text-sm text-slate-400 py-8 text-center">
-                No computed DAR v2 records found in SQLite database yet. Select a device above and click "Run DAR v2".
-              </p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm text-slate-300">
-                  <thead className="text-xs uppercase bg-slate-900/80 text-slate-400 border-b border-slate-700">
-                    <tr>
-                      <th className="py-3 px-4">Device ID</th>
-                      <th className="py-3 px-4">Date</th>
-                      <th className="py-3 px-4 text-center">Hours Stored</th>
-                      <th className="py-3 px-4 text-right">Total Vitals</th>
-                      <th className="py-3 px-4 text-right">Occupied Mins</th>
-                      <th className="py-3 px-4 text-right">Upload Mins</th>
-                      <th className="py-3 px-4 text-center">Online Ratio</th>
-                      <th className="py-3 px-4 text-center">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-700/50 font-mono text-xs">
-                    {dbSummary.map((s, idx) => (
-                      <tr key={idx} className="hover:bg-slate-750/50 transition-colors">
-                        <td className="py-3 px-4 font-bold text-white">{s.device_id}</td>
-                        <td className="py-3 px-4 text-cyan-300">{s.date}</td>
-                        <td className="py-3 px-4 text-center">{s.hour_count} / 24</td>
-                        <td className="py-3 px-4 text-right text-emerald-400 font-bold">{s.total_vitals}</td>
-                        <td className="py-3 px-4 text-right text-cyan-400">{s.total_occupied_mins}</td>
-                        <td className="py-3 px-4 text-right text-indigo-400">{s.total_upload_mins}</td>
-                        <td className="py-3 px-4 text-center">
-                          <span className="bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full">
-                            {((s.online_hours / Math.max(1, s.hour_count)) * 100).toFixed(0)}%
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          <button
-                            onClick={() => {
-                              setSelectedDevice(s.device_id);
-                              setSelectedDate(s.date);
-                              setViewMode('table');
-                            }}
-                            className="bg-cyan-600/30 hover:bg-cyan-600/50 text-cyan-300 border border-cyan-500/40 px-2.5 py-1 rounded text-[11px] font-sans font-bold"
-                          >
-                            Inspect
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
-
-        {viewMode === 'json' && (
-          <div className="bg-slate-900 border border-slate-700/80 rounded-2xl p-6 shadow-xl font-mono text-xs text-slate-300 overflow-x-auto">
-            <div className="flex justify-between items-center mb-4">
-              <span className="text-cyan-400 font-bold">Raw JSON Schema Output ({filteredRecords.length} hourly records)</span>
-              <button
-                onClick={handleExportCSV}
-                className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded-lg border border-slate-700 flex items-center gap-1.5 text-xs font-sans font-bold"
-              >
-                <Download className="w-3.5 h-3.5" /> Export CSV
-              </button>
-            </div>
-            <pre className="max-h-[500px] overflow-y-auto bg-slate-950 p-4 rounded-xl text-emerald-400 border border-slate-800">
-              {JSON.stringify(filteredRecords, null, 2)}
-            </pre>
-          </div>
-        )}
-
-        {viewMode === 'table' && (
-          <div className="bg-slate-800/80 border border-slate-700/80 rounded-2xl p-6 shadow-xl space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <Clock className="w-5 h-5 text-cyan-400" />
-                  Hourly DAR v2 Results Table
-                  <span className="text-xs font-normal text-slate-400 font-mono ml-2">
-                    (Device: {selectedDevice} | Date: {selectedDate})
-                  </span>
-                </h3>
-              </div>
-
-              <button
-                onClick={handleExportCSV}
-                disabled={records.length === 0}
-                className="bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-slate-200 text-xs font-bold px-3.5 py-2 rounded-xl border border-slate-600 flex items-center gap-2 transition-all cursor-pointer"
-              >
-                <Download className="w-4 h-4 text-cyan-400" />
-                Export CSV
-              </button>
-            </div>
-
-            {loading ? (
-              <div className="py-16 text-center text-slate-400 flex flex-col items-center gap-3">
-                <RefreshCw className="w-8 h-8 animate-spin text-cyan-400" />
-                <p className="text-sm font-medium">Loading hourly DAR records from database...</p>
-              </div>
-            ) : filteredRecords.length === 0 ? (
-              <div className="py-16 text-center text-slate-400 bg-slate-900/50 rounded-xl border border-slate-700/60 p-8 space-y-3">
-                <Activity className="w-10 h-10 text-slate-600 mx-auto" />
-                <p className="text-base font-bold text-slate-300">No Hourly Data Points Computed Yet</p>
-                <p className="text-xs text-slate-400 max-w-md mx-auto">
-                  Click <strong className="text-cyan-400">"Run DAR v2"</strong> above to execute the hourly calculation engine for <strong className="text-white">{selectedDevice}</strong> on <strong className="text-white">{selectedDate}</strong>.
-                </p>
                 <button
-                  onClick={handleRunComputation}
-                  className="mt-2 bg-cyan-600 hover:bg-cyan-500 text-white px-5 py-2.5 rounded-xl font-bold text-xs transition-all cursor-pointer shadow-lg inline-flex items-center gap-2"
+                  onClick={handleExportCSV}
+                  disabled={facilitySummaries.length === 0}
+                  className="bg-slate-700 hover:bg-slate-650 disabled:opacity-50 text-slate-200 text-xs font-bold px-3.5 py-2.5 rounded-xl border border-slate-600 flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Zap className="w-4 h-4" /> Run DAR v2 Calculation Engine
+                  <Download className="w-3.5 h-3.5 text-cyan-400" />
+                  Export CSV
                 </button>
+              </>
+            ) : (
+              /* Device Block selector */
+              <div className="flex items-center gap-2 bg-slate-950 border border-slate-750 rounded-xl px-3 py-1.5 text-sm w-full sm:w-auto">
+                <Cpu className="w-4 h-4 text-cyan-400" />
+                <span className="text-slate-400 text-xs">Device:</span>
+                <select
+                  value={selectedDevice}
+                  onChange={(e) => setSelectedDevice(e.target.value)}
+                  className="bg-transparent text-white font-mono text-xs focus:outline-none cursor-pointer max-w-[160px]"
+                >
+                  {availableDevices.map(d => (
+                    <option key={d} value={d} className="bg-slate-900 text-white font-mono">{d}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ----------------- TAB 1: FACILITY DAR SUMMARY ----------------- */}
+        {activeTab === 'facilities' && (
+          <div className="space-y-4">
+            
+            {/* Accordion toggle stats banner */}
+            <div className="flex items-center justify-between text-xs px-2 text-slate-400">
+              <p>
+                Showing <strong className="text-slate-200">{filteredFacilities.length}</strong> facilities with device logs in database.
+              </p>
+              <button
+                onClick={handleToggleAllFacilities}
+                className="text-cyan-400 hover:underline font-bold"
+              >
+                {expandedFacilities.size === filteredFacilities.length ? 'Collapse All' : 'Expand All'}
+              </button>
+            </div>
+
+            {loadingAll ? (
+              <div className="py-24 bg-slate-800/40 rounded-2xl border border-slate-800/80 text-center flex flex-col items-center justify-center gap-3">
+                <RefreshCw className="w-8 h-8 animate-spin text-cyan-400" />
+                <p className="text-sm font-medium text-slate-300">Loading daily facility telemetry records...</p>
+              </div>
+            ) : filteredFacilities.length === 0 ? (
+              <div className="py-20 bg-slate-800/40 rounded-2xl border border-slate-800/80 text-center p-8 max-w-xl mx-auto space-y-4">
+                <Building2 className="w-12 h-12 text-slate-600 mx-auto" />
+                <h3 className="text-base font-bold text-slate-200">No Facility Records For This Date</h3>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  No calculated device activity exists in the SQLite database for <strong className="text-white">{selectedDate}</strong>.
+                  You can ingest telemetry for this date range using the "Bulk Ingest Sync" or trigger computation on individual devices in the blocks tab.
+                </p>
+                <div className="flex justify-center gap-3">
+                  <button
+                    onClick={() => {
+                      const today = new Date();
+                      setSelectedDate(today.toISOString().split('T')[0]);
+                    }}
+                    className="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded-xl text-xs font-bold border border-slate-600 transition"
+                  >
+                    Check Today
+                  </button>
+                  <button
+                    onClick={() => setShowBulkSyncModal(true)}
+                    className="bg-cyan-600 hover:bg-cyan-500 text-white px-4 py-2 rounded-xl text-xs font-bold transition shadow"
+                  >
+                    Trigger Ingest Process
+                  </button>
+                </div>
               </div>
             ) : (
-              <div className="overflow-x-auto rounded-xl border border-slate-700/60">
-                <table className="w-full text-left text-sm text-slate-200">
-                  <thead className="text-xs uppercase bg-slate-900/90 text-slate-400 border-b border-slate-700">
-                    <tr>
-                      <th className="py-3.5 px-4">device_id</th>
-                      <th className="py-3.5 px-4">date</th>
-                      <th className="py-3.5 px-4 text-center">hour</th>
-                      <th className="py-3.5 px-4 text-right">vital_count</th>
-                      <th className="py-3.5 px-4 text-right">occupied_minutes</th>
-                      <th className="py-3.5 px-4 text-right">upload_minutes</th>
-                      <th className="py-3.5 px-4 text-center">online</th>
-                      <th className="py-3.5 px-4 text-center">paired</th>
-                      <th className="py-3.5 px-4 text-center">primary_issue_rca</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-700/40 font-mono text-xs bg-slate-800/40">
-                    {filteredRecords.map((r, idx) => (
-                      <tr key={idx} className="hover:bg-slate-700/40 transition-colors">
-                        <td className="py-3 px-4 font-bold text-white">{r.device_id}</td>
-                        <td className="py-3 px-4 text-slate-300">{r.date}</td>
-                        <td className="py-3 px-4 text-center">
-                          <span className="bg-slate-900 px-2.5 py-1 rounded text-cyan-300 font-bold border border-slate-700">
-                            {r.hour.toString().padStart(2, '0')}:00
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          <span className={`font-bold ${r.vital_count > 0 ? 'text-emerald-400' : 'text-slate-500'}`}>
-                            {r.vital_count}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          <span className={`font-bold ${r.occupied_minutes > 0 ? 'text-cyan-400' : 'text-slate-500'}`}>
-                            {r.occupied_minutes.toFixed(1)}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          <span className={`font-bold ${r.upload_minutes > 0 ? 'text-indigo-300' : 'text-slate-500'}`}>
-                            {r.upload_minutes.toFixed(1)}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          {r.online ? (
-                            <span className="inline-flex items-center gap-1 bg-emerald-500/15 text-emerald-400 border border-emerald-500/40 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-                              <Check className="w-3 h-3" /> True
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 bg-slate-800 text-slate-500 border border-slate-700 text-[11px] px-2.5 py-0.5 rounded-full">
-                              False
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          {r.paired ? (
-                            <span className="inline-flex items-center gap-1 bg-purple-500/15 text-purple-300 border border-purple-500/40 text-[11px] font-bold px-2.5 py-0.5 rounded-full">
-                              <Check className="w-3 h-3" /> True
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 bg-slate-800 text-slate-500 border border-slate-700 text-[11px] px-2.5 py-0.5 rounded-full">
-                              False
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          {renderRcaBadge(r.rca)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              /* Facility Accordion List */
+              <div className="space-y-3.5">
+                {filteredFacilities.map((fac) => {
+                  const isExpanded = expandedFacilities.has(fac.facility_name);
+                  const dar = fac.darRate;
+
+                  // Define DAR status badge color
+                  let darColor = "text-emerald-400 border-emerald-500/30 bg-emerald-500/10";
+                  let darProgressColor = "bg-emerald-500";
+                  if (dar < 50) {
+                    darColor = "text-red-400 border-red-500/30 bg-red-500/10";
+                    darProgressColor = "bg-red-500";
+                  } else if (dar < 85) {
+                    darColor = "text-amber-400 border-amber-500/30 bg-amber-500/10";
+                    darProgressColor = "bg-amber-500";
+                  }
+
+                  return (
+                    <div 
+                      key={fac.facility_name}
+                      className="bg-slate-800/70 border border-slate-700/80 rounded-2xl overflow-hidden shadow-md hover:border-slate-600 transition-all"
+                    >
+                      {/* Accordion Header Row */}
+                      <div 
+                        onClick={() => toggleFacilityExpand(fac.facility_name)}
+                        className="p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 cursor-pointer select-none bg-gradient-to-r hover:from-slate-750 hover:to-slate-800 transition-all"
+                      >
+                        {/* Facility Title and core info */}
+                        <div className="flex items-start gap-3">
+                          <div className="p-2.5 bg-slate-900 border border-slate-700 rounded-xl text-cyan-400">
+                            <Building2 className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <h3 className="font-bold text-white text-base leading-tight hover:text-cyan-300 transition-colors">
+                              {fac.facility_name}
+                            </h3>
+                            <div className="flex items-center gap-3 text-xs text-slate-400 mt-1">
+                              <span className="flex items-center gap-1 font-mono">
+                                <Cpu className="w-3 h-3 text-slate-500" />
+                                {fac.totalDevices} Devices
+                              </span>
+                              <span className="w-1 h-1 rounded-full bg-slate-600"></span>
+                              <span>
+                                Paired: <strong className="text-slate-300 font-mono">{fac.pairedDevicesCount}</strong>
+                              </span>
+                              <span className="w-1 h-1 rounded-full bg-slate-600"></span>
+                              <span>
+                                Active: <strong className="text-emerald-400 font-mono">{fac.activeDevicesCount}</strong>
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* DAR Performance Badge & Averages */}
+                        <div className="flex flex-wrap items-center gap-4 sm:gap-6 lg:justify-end text-xs">
+                          {/* Averages Summary */}
+                          <div className="grid grid-cols-3 gap-3 sm:gap-4 bg-slate-900/60 border border-slate-750 px-3.5 py-1.5 rounded-xl text-[11px] font-mono text-slate-300">
+                            <div>
+                              <span className="text-slate-500 block text-[9px] uppercase font-bold">Avg Vitals</span>
+                              <span className="font-bold text-emerald-400">{Math.round(fac.avgVitals).toLocaleString()}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block text-[9px] uppercase font-bold">Occupied</span>
+                              <span className="font-bold text-cyan-400">{fac.avgOccupiedHours.toFixed(1)}h</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block text-[9px] uppercase font-bold">Uploaded</span>
+                              <span className="font-bold text-indigo-400">{fac.avgUploadHours.toFixed(1)}h</span>
+                            </div>
+                          </div>
+
+                          {/* DAR Progress Bar and Percent */}
+                          <div className="flex items-center gap-3">
+                            <div className="w-24 bg-slate-900 rounded-full h-2 overflow-hidden border border-slate-750 hidden sm:block">
+                              <div className={`h-full ${darProgressColor}`} style={{ width: `${dar}%` }}></div>
+                            </div>
+                            <div className={`border font-bold text-xs px-3 py-1 rounded-lg flex items-center gap-1 shadow-sm font-mono ${darColor}`}>
+                              DAR: {dar.toFixed(1)}%
+                            </div>
+                          </div>
+
+                          {/* Expand chevron */}
+                          <div className="text-slate-400 p-1">
+                            {isExpanded ? <ChevronUp className="w-4 h-4 text-cyan-400" /> : <ChevronDown className="w-4 h-4" />}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Expanded Device List Accordion */}
+                      {isExpanded && (
+                        <div className="border-t border-slate-700/60 bg-slate-900/30 p-4 sm:p-5">
+                          <div className="overflow-x-auto rounded-xl border border-slate-700/50 bg-slate-900/40">
+                            <table className="w-full text-left text-xs text-slate-300">
+                              <thead className="bg-slate-950 text-slate-400 text-[10px] uppercase tracking-wider font-bold border-b border-slate-700/60">
+                                <tr>
+                                  <th className="py-3 px-4">Device ID</th>
+                                  <th className="py-3 px-4">Model</th>
+                                  <th className="py-3 px-4 text-center">Status</th>
+                                  <th className="py-3 px-4 text-right">Vitals Records</th>
+                                  <th className="py-3 px-4 text-right">Occupancy Hours</th>
+                                  <th className="py-3 px-4 text-right">Upload Hours</th>
+                                  <th className="py-3 px-4 text-center">Operational Issue (RCA)</th>
+                                  <th className="py-3 px-4 text-center">Action</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800 font-mono">
+                                {fac.devices.map((dev) => (
+                                  <tr key={dev.device_id} className="hover:bg-slate-800/40 transition-all">
+                                    <td className="py-2.5 px-4 font-bold text-white text-xs">{dev.device_id}</td>
+                                    <td className="py-2.5 px-4 text-[11px] text-slate-400">{dev.model}</td>
+                                    
+                                    {/* Connectivity/Pairing States */}
+                                    <td className="py-2.5 px-4 text-center text-[10px] font-sans">
+                                      <div className="flex items-center justify-center gap-1.5">
+                                        <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                                          dev.isPaired ? 'bg-purple-500/10 text-purple-300 border border-purple-500/20' : 'bg-slate-800 text-slate-500'
+                                        }`}>
+                                          {dev.isPaired ? 'Paired' : 'Unpaired'}
+                                        </span>
+                                        <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                                          dev.isActive ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-slate-800 text-slate-500'
+                                        }`}>
+                                          {dev.isActive ? 'Active' : 'Idle'}
+                                        </span>
+                                      </div>
+                                    </td>
+
+                                    {/* Aggregates */}
+                                    <td className={`py-2.5 px-4 text-right text-xs font-bold ${dev.totalVitals > 0 ? 'text-emerald-400' : 'text-slate-500'}`}>
+                                      {dev.totalVitals.toLocaleString()}
+                                    </td>
+                                    <td className={`py-2.5 px-4 text-right text-xs ${dev.totalOccupiedMins > 0 ? 'text-cyan-400' : 'text-slate-500'}`}>
+                                      {(dev.totalOccupiedMins / 60).toFixed(1)}h
+                                    </td>
+                                    <td className={`py-2.5 px-4 text-right text-xs ${dev.totalUploadMins > 0 ? 'text-indigo-400' : 'text-slate-500'}`}>
+                                      {(dev.totalUploadMins / 60).toFixed(1)}h
+                                    </td>
+
+                                    {/* RCA Diagnostic Status */}
+                                    <td className="py-2.5 px-4 text-center font-sans">
+                                      <div className="flex flex-wrap justify-center gap-1 max-w-[180px] mx-auto">
+                                        {dev.rcaList.length === 0 ? (
+                                          <span className="bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-[9px] font-bold px-1.5 py-0.5 rounded">
+                                            Healthy
+                                          </span>
+                                        ) : (
+                                          dev.rcaList.slice(0, 2).map(rc => (
+                                            <span key={rc} className="bg-amber-500/10 text-amber-300 border border-amber-500/20 text-[9px] font-bold px-1.5 py-0.5 rounded">
+                                              {rc.replace('_', ' ')}
+                                            </span>
+                                          ))
+                                        )}
+                                      </div>
+                                    </td>
+
+                                    {/* Switch to detailed 6-hour blocks */}
+                                    <td className="py-2.5 px-4 text-center font-sans">
+                                      <button
+                                        onClick={() => inspectDeviceBlocks(dev.device_id)}
+                                        className="bg-cyan-600/20 hover:bg-cyan-600/40 text-cyan-300 border border-cyan-500/30 text-[10px] font-bold px-2 py-1 rounded transition flex items-center gap-1 mx-auto cursor-pointer"
+                                      >
+                                        Inspect Blocks
+                                        <ArrowRight className="w-3 h-3" />
+                                      </button>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
         )}
+
+        {/* ----------------- TAB 2: DETAILED DEVICE 6-HOUR BLOCKS ----------------- */}
+        {activeTab === 'blocks' && (
+          <div className="space-y-6">
+
+            {/* Core Diagnostics Table Card */}
+            <div className="bg-slate-800/80 border border-slate-700/60 rounded-2xl p-5 shadow-xl space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-700/50 pb-4">
+                <div>
+                  <h3 className="text-base font-bold text-white flex items-center gap-2">
+                    <Clock className="w-5 h-5 text-cyan-400" />
+                    6-Hour Compliance Blocks Analysis
+                    <span className="text-xs font-mono font-normal text-slate-400 ml-1.5">
+                      (Device: <strong className="text-white">{selectedDevice}</strong> on <strong className="text-white">{selectedDate}</strong>)
+                    </span>
+                  </h3>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {recomputingSingle ? (
+                    <button
+                      disabled
+                      className="bg-slate-750 text-slate-400 px-3.5 py-2 rounded-xl text-xs font-bold border border-slate-700 flex items-center gap-1.5"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      Computing live logs...
+                    </button>
+                  ) : (
+                    <button
+                      onClick={handleRecomputeSingle}
+                      disabled={loadingSingle}
+                      className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-xl text-xs font-bold border border-cyan-500 transition shadow-md flex items-center gap-1.5 cursor-pointer"
+                      title="Fetch live postcompute and pairing files to recalculate blocks"
+                    >
+                      <Zap className="w-3.5 h-3.5" />
+                      Recompute Blocks
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {error && (
+                <div className="bg-red-950/60 border border-red-500/40 text-red-200 p-4 rounded-xl text-xs flex items-center gap-2">
+                  <XCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              {loadingSingle ? (
+                <div className="py-20 text-center text-slate-400 flex flex-col items-center gap-3">
+                  <RefreshCw className="w-7 h-7 animate-spin text-cyan-400" />
+                  <p className="text-xs font-medium">Reading compliance records from database...</p>
+                </div>
+              ) : singleDeviceRecords.length === 0 ? (
+                <div className="py-16 text-center bg-slate-900/50 rounded-xl border border-slate-750 p-8 space-y-4 max-w-lg mx-auto">
+                  <Activity className="w-10 h-10 text-slate-600 mx-auto" />
+                  <h4 className="text-sm font-bold text-slate-200">No Block Data Points Extracted</h4>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    No 6-hour block records exist in local storage for device <strong className="text-white">{selectedDevice}</strong> on <strong className="text-white">{selectedDate}</strong>.
+                    You can trigger an automated analytical run across live API telemetry for this period right now.
+                  </p>
+                  <button
+                    onClick={handleRecomputeSingle}
+                    className="bg-cyan-600 hover:bg-cyan-500 text-white px-4 py-2 rounded-xl font-bold text-xs transition shadow-md inline-flex items-center gap-1.5"
+                  >
+                    <Zap className="w-4 h-4" /> Run Live Calculations
+                  </button>
+                </div>
+              ) : (
+                /* Sleek 6-Hour Block Table */
+                <div className="overflow-x-auto rounded-xl border border-slate-700/60">
+                  <table className="w-full text-left text-sm text-slate-200">
+                    <thead className="text-[10px] uppercase bg-slate-900 text-slate-400 border-b border-slate-700 font-bold tracking-wider">
+                      <tr>
+                        <th className="py-3 px-4">Device ID</th>
+                        <th className="py-3 px-4">Date</th>
+                        <th className="py-3 px-4 text-center">6-Hour Compliance Interval</th>
+                        <th className="py-3 px-4 text-right">Vitals Computed</th>
+                        <th className="py-3 px-4 text-right">Bed Occupancy (Minutes)</th>
+                        <th className="py-3 px-4 text-right">Data Upload (Minutes)</th>
+                        <th className="py-3 px-4 text-center">Online Status</th>
+                        <th className="py-3 px-4 text-center">Paired Status</th>
+                        <th className="py-3 px-4 text-center">Operational Health Diagnostic (RCA)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-750 font-mono text-xs bg-slate-800/40">
+                      {singleDeviceRecords.map((r, idx) => (
+                        <tr key={idx} className="hover:bg-slate-750/30 transition-colors">
+                          <td className="py-3 px-4 font-bold text-white">{r.device_id}</td>
+                          <td className="py-3 px-4 text-slate-300">{r.date}</td>
+                          <td className="py-3 px-4 text-center">
+                            <span className="bg-slate-950 px-2.5 py-1 rounded text-cyan-300 font-bold border border-slate-750">
+                              {r.hour === 0 ? "00:00 - 06:00" :
+                               r.hour === 6 ? "06:00 - 12:00" :
+                               r.hour === 12 ? "12:00 - 18:00" :
+                               r.hour === 18 ? "18:00 - 24:00" :
+                               `${r.hour.toString().padStart(2, '0')}:00`}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <span className={`font-bold ${r.vital_count > 0 ? 'text-emerald-400' : 'text-slate-500'}`}>
+                              {r.vital_count}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <span className={`font-bold ${r.occupied_minutes > 0 ? 'text-cyan-400' : 'text-slate-500'}`}>
+                              {r.occupied_minutes.toFixed(1)} / 360
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <span className={`font-bold ${r.upload_minutes > 0 ? 'text-indigo-300' : 'text-slate-500'}`}>
+                              {r.upload_minutes.toFixed(1)} / 360
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-center font-sans">
+                            {r.online ? (
+                              <span className="inline-flex items-center gap-1 bg-emerald-500/15 text-emerald-400 border border-emerald-500/20 text-[10px] font-bold px-2 py-0.5 rounded-full">
+                                <Check className="w-3 h-3" /> Online
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 bg-slate-800 text-slate-500 border border-slate-700 text-[10px] px-2 py-0.5 rounded-full">
+                                Offline
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-center font-sans">
+                            {r.paired ? (
+                              <span className="inline-flex items-center gap-1 bg-purple-500/15 text-purple-300 border border-purple-500/20 text-[10px] font-bold px-2 py-0.5 rounded-full">
+                                <Check className="w-3 h-3" /> Paired
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 bg-slate-800 text-slate-500 border border-slate-700 text-[10px] px-2 py-0.5 rounded-full">
+                                Unpaired
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-center font-sans">
+                            {renderSimpleRcaBadge(r.rca)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Selector Presets helper bar */}
+            <div className="bg-slate-800/50 border border-slate-750 rounded-xl p-4 flex flex-wrap items-center gap-2">
+              <span className="text-xs text-slate-400 font-medium mr-1 flex items-center gap-1">
+                <Cpu className="w-3 h-3 text-cyan-400" />
+                Quick Presets:
+              </span>
+              {PRESET_DEVICES.map(dev => (
+                <button
+                  key={dev}
+                  onClick={() => setSelectedDevice(dev)}
+                  className={`text-xs px-2.5 py-1 rounded-lg font-mono font-medium border transition ${
+                    selectedDevice === dev
+                      ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/60 font-bold'
+                      : 'bg-slate-900/60 text-slate-400 border-slate-700 hover:text-slate-200 hover:border-slate-600'
+                  }`}
+                >
+                  {dev}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
       </main>
-      )}
+
+      {/* Bulk Sync Modal */}
+      <BulkSyncModal
+        isOpen={showBulkSyncModal}
+        onClose={() => setShowBulkSyncModal(false)}
+        onSyncComplete={() => {
+          fetchSummary();
+          fetchAllDateRecords(selectedDate);
+          if (selectedDevice) {
+            fetchSingleDeviceRecords(selectedDevice, selectedDate);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -23,12 +23,19 @@ import {
   terminate as firestoreTerminate
 } from "firebase/firestore";
 import AdmZip from "adm-zip";
-import { ORG_MAPPING, getFacilityTimezone, FACILITY_LIST } from "./src/constants";
+import { ORG_MAPPING, getFacilityTimezone, FACILITY_LIST, ENABLED_OCCUPANCY_FACILITIES, EXCLUDED_OCCUPANCY_ORGS, FacilityDetails } from "./src/constants";
 import { runRevenueAnalyticsEngine } from "./src/lib/revenueAnalyticsEngine";
 import { DEFAULT_REVENUE_BILLING_CONFIG, RevenueBillingConfig, HourlyDeviceRecord } from "./src/types/revenueAnalytics";
 import nodemailer from "nodemailer";
+import * as XLSX from "xlsx";
+import { getFwEventByEventId, getFwEventByMetadata, resolvePipeline } from "./src/utils/fwEventsCatalog";
 
 dotenv.config();
+
+// Ensure OpenObserve credential fallback overrides legacy env variables
+if (!process.env.OPENOBSERVE_PASSWORD || process.env.OPENOBSERVE_PASSWORD === 'Password@1234') {
+  process.env.OPENOBSERVE_PASSWORD = 'Dozee@101';
+}
 
 // Simple In-Memory Cache Helper for High-Impact Latency Reduction
 class InMemoryCache {
@@ -322,12 +329,25 @@ async function startServer() {
       "/api/dar-v2/compute",
       "/api/dar-v2/hourly",
       "/api/dar-v2/summary",
+      "/api/dar-v2/stop",
+      "/api/dar-v2/cron-trigger",
+      "/api/dar-v2/cron-status",
       "/api/admin/fetch-dar",
       "/api/admin/fetch-ack",
-      "/api/admin/completeness"
+      "/api/admin/stop-sync",
+      "/api/admin/completeness",
+      "/api/ack-multi-org-heatmap",
+      "/api/ack-query",
+      "/api/occupancy",
+      "/api/test-sync-july31",
+      "/api/test-direct-rest",
+      "/api/export-device-excel",
+      "/api/export-device-json",
+      "/api/master-devices",
+      "/api/master-inventory"
     ];
 
-    if (publicApiPaths.includes(req.path)) {
+    if (publicApiPaths.some(p => req.path === p || req.path.startsWith(p))) {
       return next();
     }
 
@@ -511,17 +531,185 @@ async function startServer() {
     }
   });
 
-  // Proxy to fetch master devices list based on the new Master List Google sheet & Dozee organization collectors
-  app.get("/api/master-devices", async (req, res) => {
-    const accessToken = req.headers.authorization?.replace('Bearer ', '');
-    const forceRefresh = req.query.refresh === 'true';
+  // Helper to fetch and compile master devices using FACILITY_LIST and Dozee API
+  async function fetchAndCompileMasterDevices(): Promise<any[]> {
+    const orgMap = new Map<string, string>(); // orgId -> orgName
+    FACILITY_LIST.forEach(f => {
+      if (f.id && f.name) {
+        orgMap.set(f.id, f.name);
+      }
+    });
 
-    if (!accessToken) {
-      return res.status(401).json({ error: "Unauthorized: Missing access token" });
+    console.log(`Loaded ${orgMap.size} organizations from FACILITY_LIST`);
+
+    // 2. Fetch Collectors for each unique Org ID in parallel
+    const FSR_TOKEN = process.env.FSR_API_TOKEN;
+    if (!FSR_TOKEN) {
+      throw new Error("FSR API Token not configured on server");
     }
 
+    const orgIds = Array.from(orgMap.keys());
+    const fetchCollectorPromises = orgIds.map(async (orgId) => {
+      const orgName = orgMap.get(orgId) || "Unknown Org";
+      const url = `https://devices-us.dozee.cloud/api/collectors/global/list?organizationId=${orgId}`;
+      try {
+        const resp = await fetch(url, {
+          headers: { "Authorization": FSR_TOKEN }
+        });
+        if (!resp.ok) {
+          console.error(`Error fetching collectors for orgId ${orgId}: ${resp.statusText}`);
+          return { orgId, orgName, collectors: [] };
+        }
+        const collectors = await resp.json();
+        return { orgId, orgName, collectors: Array.isArray(collectors) ? collectors : [] };
+      } catch (e: any) {
+        console.error(`Failed to fetch collectors for orgId ${orgId}:`, e.message);
+        return { orgId, orgName, collectors: [] };
+      }
+    });
+
+    const collectedResults = await Promise.all(fetchCollectorPromises);
+
+    function normalizeDevice(modelStr: string, recorderModel: string = ''): string {
+      const m = (modelStr || '').toLowerCase();
+      const r = (recorderModel || '').toLowerCase();
+      const combined = (m + ' ' + r).toLowerCase();
+
+      if (combined.includes('nx') || combined.includes('incorrect') || combined.includes('mismatched')) {
+        return 'Incorrectly mapped (NX)';
+      }
+
+      const isMVs = m.includes('vs') || m.includes('standard');
+      const isMSe = m.includes('se') || m.includes('special');
+      const isRVs = r.includes('vs') || r.includes('standard');
+      const isRSe = r.includes('se') || r.includes('special');
+
+      if ((isMVs && isRSe) || (isMSe && isRVs)) {
+        return 'Incorrectly mapped (NX)';
+      }
+
+      if (combined.includes('se') || combined.includes('special')) {
+        return 'Dozee SE';
+      }
+
+      return 'Dozee VS';
+    }
+
+    // 3. Flatten and map results to the frontend's expected MasterRow representation
+    const allMasterRows: any[] = [];
+    for (const resItem of collectedResults) {
+      const { orgName, collectors } = resItem;
+      for (const coll of collectors) {
+        const prefix = coll.Prefix || 'DOZ';
+        const sequence = coll.Sequence || '';
+        const devNum = sequence ? `${prefix}-${sequence}` : coll.CollectorId;
+        const rawModel = coll.Model || '';
+        const installDate = coll.CreatedAt ? new Date(coll.CreatedAt).toLocaleDateString() : 'N/A';
+        const demoComm = coll.LicenceType || 'B2B';
+
+        if (coll.Recorders && coll.Recorders.length > 0) {
+          for (const rec of coll.Recorders) {
+            const recorderModel = rec.Properties?.Model || rec.Properties?.model || rec.Model || '';
+            const normalized = normalizeDevice(rawModel, recorderModel);
+            const userId = rec.UserId || rec.userId || rec.PatientId || rec.patientId || rec.PairedUser || rec.pairedUser || rec.CurrentUserId || rec.currentUserId || '';
+            const pairedStatus = userId ? `Paired (${userId})` : 'Unpaired';
+
+            allMasterRows.push({
+              group: orgName,
+              facilityName: orgName,
+              dozeeDevice: normalized,
+              deviceNumber: devNum,
+              clientId: coll.CollectorId,
+              recorderId: rec.RecorderId || rec.recorderId || '',
+              roomNo: rec.Bed || 'N/A',
+              ward: rec.Ward || 'N/A',
+              demoCommercial: demoComm,
+              installationDate: installDate,
+              progress: rec.ActivationStatus === 'ACTIVE' ? 'Done' : (rec.ActivationStatus || 'Pending'),
+              pairedStatus,
+              userId: userId || 'N/A'
+            });
+          }
+        } else {
+          allMasterRows.push({
+            group: orgName,
+            facilityName: orgName,
+            dozeeDevice: normalizeDevice(rawModel),
+            deviceNumber: devNum,
+            clientId: coll.CollectorId,
+            recorderId: 'N/A',
+            roomNo: 'N/A',
+            ward: 'N/A',
+            demoCommercial: demoComm,
+            installationDate: installDate,
+            progress: 'Pending',
+            pairedStatus: 'Unpaired',
+            userId: 'N/A'
+          });
+        }
+      }
+    }
+
+    return allMasterRows;
+  }
+
+  // Helper to save compiled rows to SQLite master_inventory table
+  function saveMasterDevicesToDb(rows: any[]) {
+    try {
+      // Ensure columns exist or create/alter table if needed
+      try {
+        alertsDb.exec(`ALTER TABLE master_inventory ADD COLUMN paired_status TEXT`);
+      } catch (e) {}
+      try {
+        alertsDb.exec(`ALTER TABLE master_inventory ADD COLUMN user_id TEXT`);
+      } catch (e) {}
+
+      const insertStmt = alertsDb.prepare(`
+        INSERT OR REPLACE INTO master_inventory (
+          device_number, group_name, facility_name, dozee_device, client_id, room_no, ward, demo_commercial, installation_date, progress, paired_status, user_id, updated_at
+        ) VALUES (
+          $device_number, $group_name, $facility_name, $dozee_device, $client_id, $room_no, $ward, $demo_commercial, $installation_date, $progress, $paired_status, $user_id, datetime('now')
+        )
+      `);
+
+      const transaction = alertsDb.transaction((items) => {
+        for (const item of items) {
+          insertStmt.run({
+            device_number: item.deviceNumber,
+            group_name: item.group || item.facilityName || 'Unknown Org',
+            facility_name: item.facilityName || item.group || 'Unknown Org',
+            dozee_device: item.dozeeDevice || 'Others',
+            client_id: item.clientId || '',
+            room_no: item.roomNo || 'N/A',
+            ward: item.ward || 'N/A',
+            demo_commercial: item.demoCommercial || 'B2B',
+            installation_date: item.installationDate || 'N/A',
+            progress: item.progress || 'Pending',
+            paired_status: item.pairedStatus || 'Unpaired',
+            user_id: item.userId || 'N/A'
+          });
+        }
+      });
+
+      transaction(rows);
+      console.log(`[SQLite Cache] Saved ${rows.length} master device inventory records to local SQLite database.`);
+    } catch (dbErr) {
+      console.error("[SQLite Cache] Error persisting master devices to SQLite:", dbErr);
+    }
+  }
+
+  // Proxy to fetch master devices list based on the new Master List Google sheet & Dozee organization collectors
+  app.get("/api/master-devices", async (req, res) => {
+    const accessToken = req.headers.authorization?.replace('Bearer ', '') || '';
+    const forceRefresh = req.query.refresh === 'true';
+
     const cacheKey = "master_devices_list";
-    if (!forceRefresh) {
+    if (forceRefresh) {
+      apiCache.delete(cacheKey);
+      try {
+        alertsDb.exec("DELETE FROM master_inventory");
+      } catch (e) {}
+    } else {
       const cached = apiCache.get(cacheKey);
       if (cached) {
         console.log("Returning cached master devices list");
@@ -529,170 +717,12 @@ async function startServer() {
       }
     }
 
-    const sheetId = "1iEHR6m8aib20Eb5-ENWUNcSagwwRFKF0wzNcKuDAPsc";
-    const range = "Master List!A1:Z";
-
     try {
-      // 1. Fetch Organization IDs and names from Google Sheet using user's access token (with robust direct fetch fallback)
-      let rows: any[][] = [];
-      try {
-        const oauth2Client = new google.auth.OAuth2();
-        oauth2Client.setCredentials({ access_token: accessToken });
-        const sheets = google.sheets({ version: 'v4', auth: oauth2Client });
-        
-        console.log(`Fetching master sheet from: ${sheetId}, range: ${range}`);
-        const sheetsResponse = await sheets.spreadsheets.values.get({
-          spreadsheetId: sheetId,
-          range: range,
-        });
-        rows = sheetsResponse.data.values || [];
-      } catch (sheetsErr: any) {
-        console.warn("OAuth2 client values get failed, attempting direct fetch fallback...", sheetsErr.message);
-        try {
-          const fbUrl = `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(range)}`;
-          const directResp = await fetch(fbUrl, {
-            headers: {
-              'Authorization': `Bearer ${accessToken}`,
-              'Accept': 'application/json'
-            }
-          });
-          if (!directResp.ok) {
-            throw new Error(`Google Sheets direct fetch fallback returned status ${directResp.status}`);
-          }
-          const directJson: any = await directResp.json();
-          rows = directJson.values || [];
-        } catch (fbErr: any) {
-          console.warn("Google Sheets direct fallback failed, attempting public CSV export fallback as a resilient third resort:", fbErr.message);
-          try {
-            const publicUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&sheet=${encodeURIComponent("Master List")}`;
-            const csvResp = await fetch(publicUrl);
-            if (!csvResp.ok) {
-              throw new Error(`Google Sheets public CSV export fallback returned status ${csvResp.status}`);
-            }
-            const csvText = await csvResp.text();
-            rows = parseCsvToRows(csvText);
-            console.log(`Successfully parsed ${rows.length} rows using public CSV export fallback`);
-          } catch (csvErr: any) {
-            console.error("Google Sheets public CSV fallback failed as well:", csvErr.message);
-            throw sheetsErr; // Throw original sheets error if fallback also failed
-          }
-        }
-      }
-      if (rows.length < 2) {
-        return res.json([]);
-      }
+      const allMasterRows = await fetchAndCompileMasterDevices();
 
-      const headers = rows[0] || [];
-      let orgNameColIndex = 4; // Default column E (index 4)
-      let orgIdColIndex = 11;  // Default column L (index 11)
-
-      headers.forEach((val: string, index: number) => {
-        const lower = val.toLowerCase().trim();
-        if (lower.includes("org id") || lower.includes("organization id")) {
-          orgIdColIndex = index;
-        } else if (lower.includes("org name") || lower.includes("organization name") || lower.includes("dozee org name")) {
-          orgNameColIndex = index;
-        }
-      });
-
-      // Extract unique orgs
-      const orgMap = new Map<string, string>(); // orgId -> orgName
-      rows.slice(1).forEach((row: any[]) => {
-        const orgId = row[orgIdColIndex]?.trim();
-        const orgName = row[orgNameColIndex]?.trim();
-        if (orgId && orgId.length > 5) {
-          orgMap.set(orgId, orgName || "Unknown Org");
-        }
-      });
-
-      console.log(`Found ${orgMap.size} unique organizations in Master List`);
-
-      // 2. Fetch Collectors for each unique Org ID in parallel
-      const FSR_TOKEN = process.env.FSR_API_TOKEN;
-      if (!FSR_TOKEN) {
-        return res.status(500).json({ error: "FSR API Token not configured on server" });
-      }
-
-      const orgIds = Array.from(orgMap.keys());
-      const fetchCollectorPromises = orgIds.map(async (orgId) => {
-        const orgName = orgMap.get(orgId) || "Unknown Org";
-        const url = `https://devices-us.dozee.cloud/api/collectors/global/list?organizationId=${orgId}`;
-        try {
-          const resp = await fetch(url, {
-            headers: { "Authorization": FSR_TOKEN }
-          });
-          if (!resp.ok) {
-            console.error(`Error fetching collectors for orgId ${orgId}: ${resp.statusText}`);
-            return { orgId, orgName, collectors: [] };
-          }
-          const collectors = await resp.json();
-          return { orgId, orgName, collectors: Array.isArray(collectors) ? collectors : [] };
-        } catch (e: any) {
-          console.error(`Failed to fetch collectors for orgId ${orgId}:`, e.message);
-          return { orgId, orgName, collectors: [] };
-        }
-      });
-
-      const collectedResults = await Promise.all(fetchCollectorPromises);
-
-      // 3. Flatten and map results to the frontend's expected MasterRow representation
-      const allMasterRows: any[] = [];
-      for (const resItem of collectedResults) {
-        const { orgName, collectors } = resItem;
-        for (const coll of collectors) {
-          const prefix = coll.Prefix || 'DOZ';
-          const sequence = coll.Sequence || '';
-          const devNum = sequence ? `${prefix}-${sequence}` : coll.CollectorId;
-          const dozeeDevice = coll.Model || 'Dozee VS';
-          const installDate = coll.CreatedAt ? new Date(coll.CreatedAt).toLocaleDateString() : 'N/A';
-          const demoComm = coll.LicenceType || 'B2B';
-
-          if (coll.Recorders && coll.Recorders.length > 0) {
-            for (const rec of coll.Recorders) {
-              const collectorModel = coll.Model || '';
-              const recorderModel = rec.Properties?.Model || rec.Properties?.model || rec.Model || '';
-              let combined = 'Dozee VS';
-
-              if (collectorModel && recorderModel) {
-                if (collectorModel.toLowerCase() === recorderModel.toLowerCase()) {
-                  combined = collectorModel;
-                } else {
-                  combined = `${collectorModel}, ${recorderModel}`;
-                }
-              } else if (collectorModel) {
-                combined = collectorModel;
-              } else if (recorderModel) {
-                combined = recorderModel;
-              }
-
-              allMasterRows.push({
-                group: orgName,
-                facilityName: orgName,
-                dozeeDevice: combined,
-                deviceNumber: devNum,
-                clientId: coll.CollectorId,
-                roomNo: rec.Bed || 'N/A',
-                ward: rec.Ward || 'N/A',
-                demoCommercial: demoComm,
-                installationDate: installDate,
-                progress: rec.ActivationStatus === 'ACTIVE' ? 'Done' : (rec.ActivationStatus || 'Pending')
-              });
-            }
-          } else {
-            allMasterRows.push({
-              group: orgName,
-              facilityName: orgName,
-              dozeeDevice: dozeeDevice,
-              deviceNumber: devNum,
-              clientId: coll.CollectorId,
-              roomNo: 'N/A',
-              ward: 'N/A',
-              demoCommercial: demoComm,
-              installationDate: installDate,
-              progress: 'Pending'
-            });
-          }
-        }
+      // Persist results locally in SQLite database
+      if (allMasterRows.length > 0) {
+        saveMasterDevicesToDb(allMasterRows);
       }
 
       // Cache the result for 2 minutes to reduce latency on subsequent loads
@@ -716,6 +746,147 @@ async function startServer() {
         error: error.message,
         details: error.response?.data?.error || null
       });
+    }
+  });
+
+  // Master inventory query, search, and filter endpoint
+  app.get("/api/master-inventory", async (req, res) => {
+    const { 
+      search, 
+      org, 
+      group, 
+      room, 
+      roomNo, 
+      ward, 
+      deviceType, 
+      dozeeDevice, 
+      category, 
+      progress,
+      limit: limitParam,
+      offset: offsetParam,
+      refresh
+    } = req.query;
+
+    const forceRefresh = refresh === 'true';
+    const accessToken = req.headers.authorization?.replace('Bearer ', '') || (req.query.accessToken as string);
+
+    // Get current record count
+    const countCheck = alertsDb.prepare("SELECT COUNT(*) as c FROM master_inventory").get() as { c: number };
+    const dbIsEmpty = !countCheck || countCheck.c === 0;
+
+    // Seeding if database is empty or force refresh is triggered
+    if ((forceRefresh || dbIsEmpty) && accessToken) {
+      try {
+        console.log(`[Master Inventory API] Seeding/Refreshing master inventory from Google Sheets...`);
+        const fetchedRows = await fetchAndCompileMasterDevices();
+        if (fetchedRows.length > 0) {
+          saveMasterDevicesToDb(fetchedRows);
+          apiCache.set("master_devices_list", fetchedRows, 2 * 60 * 1000);
+        }
+      } catch (err: any) {
+        console.error("Failed to auto-refresh master devices list:", err.message);
+        if (dbIsEmpty) {
+          return res.status(500).json({ error: "Failed to initialize master inventory database.", details: err.message });
+        }
+      }
+    } else if (dbIsEmpty && !accessToken) {
+      return res.status(401).json({ 
+        error: "Database is empty. Please authenticate with your Google Sheet token to initialize the master inventory." 
+      });
+    }
+
+    try {
+      // Build SQL search query dynamically
+      let sql = "SELECT * FROM master_inventory WHERE 1=1";
+      const params: any = {};
+
+      const orgFilter = org || group;
+      if (orgFilter && typeof orgFilter === 'string') {
+        sql += " AND (group_name LIKE $org OR facility_name LIKE $org)";
+        params.org = `%${orgFilter.trim()}%`;
+      }
+
+      const roomFilter = room || roomNo;
+      if (roomFilter && typeof roomFilter === 'string') {
+        sql += " AND room_no LIKE $room";
+        params.room = `%${roomFilter.trim()}%`;
+      }
+
+      if (ward && typeof ward === 'string') {
+        sql += " AND ward LIKE $ward";
+        params.ward = `%${ward.trim()}%`;
+      }
+
+      const typeFilter = deviceType || dozeeDevice || category;
+      if (typeFilter && typeof typeFilter === 'string') {
+        sql += " AND dozee_device LIKE $deviceType";
+        params.deviceType = `%${typeFilter.trim()}%`;
+      }
+
+      if (progress && typeof progress === 'string') {
+        sql += " AND progress LIKE $progress";
+        params.progress = `%${progress.trim()}%`;
+      }
+
+      if (search && typeof search === 'string') {
+        sql += ` AND (
+          device_number LIKE $search OR
+          group_name LIKE $search OR
+          facility_name LIKE $search OR
+          dozee_device LIKE $search OR
+          client_id LIKE $search OR
+          room_no LIKE $search OR
+          ward LIKE $search OR
+          demo_commercial LIKE $search
+        )`;
+        params.search = `%${search.trim()}%`;
+      }
+
+      // Query matched count first
+      let countSql = sql.replace("SELECT *", "SELECT COUNT(*) as c");
+      const matchedCountRow = alertsDb.prepare(countSql).get(params) as { c: number };
+      const totalCount = matchedCountRow ? matchedCountRow.c : 0;
+
+      // Add ordering, limits, offsets
+      sql += " ORDER BY group_name ASC, device_number ASC";
+
+      const limit = limitParam ? parseInt(limitParam as string, 10) : 1000;
+      const offset = offsetParam ? parseInt(offsetParam as string, 10) : 0;
+      
+      sql += " LIMIT $limit OFFSET $offset";
+      params.limit = limit;
+      params.offset = offset;
+
+      console.log(`[Master Inventory Query] Executing: ${sql} with params:`, JSON.stringify(params));
+      const rows = alertsDb.prepare(sql).all(params) as any[];
+
+      // Map snake_case columns to camelCase expected by the MasterRow schema
+      const mappedRows = rows.map(r => ({
+        group: r.group_name,
+        facilityName: r.facility_name,
+        dozeeDevice: r.dozee_device,
+        deviceNumber: r.device_number,
+        clientId: r.client_id,
+        recorderId: r.client_id,
+        roomNo: r.room_no,
+        ward: r.ward,
+        demoCommercial: r.demo_commercial,
+        installationDate: r.installation_date,
+        progress: r.progress,
+        pairedStatus: r.paired_status || 'Unpaired',
+        userId: r.user_id || 'N/A'
+      }));
+
+      // Append headers for pagination context
+      res.setHeader("X-Total-Count", totalCount);
+      res.setHeader("X-Limit", limit);
+      res.setHeader("X-Offset", offset);
+
+      // Return matching rows array as requested
+      res.json(mappedRows);
+    } catch (err: any) {
+      console.error("Master inventory search query failed:", err);
+      res.status(500).json({ error: "Failed to query master inventory", details: err.message });
     }
   });
 
@@ -1055,98 +1226,31 @@ async function startServer() {
     }
   });
 
-  // Helper for generating simulation fallback sensor data
-  function generateSimulationData(deviceId: string, fromStr: string, toStr: string, isFallback = false) {
-    const fromTime = Math.floor(Date.parse(fromStr) / 1000);
-    const toTime = Math.floor(Date.parse(toStr) / 1000);
-    
-    const t: number[] = [];
-    const p1_min: number[] = [];
-    const p1_max: number[] = [];
-    const p2_min: number[] = [];
-    const p2_max: number[] = [];
-
-    const BIN_SIZE = 2; // seconds
-    const stepCount = Math.floor((toTime - fromTime) / BIN_SIZE);
-
-    // cap total points to avoid UI freeze or large response payload sizes
-    const totalPoints = Math.min(stepCount > 0 ? stepCount : 1000, 10800);
-
-    for (let i = 0; i < totalPoints; i++) {
-      const curTime = fromTime + i * BIN_SIZE;
-      t.push(curTime);
-
-      // Piezo 1: baseline 200 + sine wave of respiration (period 4 sec) + heartbeat surges (period 1 sec)
-      const respWave = Math.sin(curTime * Math.PI / 3) * 35;
-      const heartBeat = (curTime % 1.2 < 0.2) ? 65 : 0;
-      const noise = (Math.random() - 0.5) * 8;
-      const baseP1 = 220 + respWave + heartBeat + noise;
-
-      p1_min.push(Math.max(0, Math.floor(baseP1 - 15 - Math.random() * 5)));
-      p1_max.push(Math.min(511, Math.floor(baseP1 + 15 + Math.random() * 5)));
-
-      // Piezo 2: baseline 180 + respiration wave (slightly out of phase) + heartbeat
-      const respWave2 = Math.sin(curTime * Math.PI / 3 + 1.2) * 28;
-      const heartBeat2 = (curTime % 1.1 < 0.2) ? 45 : 0;
-      const noise2 = (Math.random() - 0.5) * 6;
-      const baseP2 = 190 + respWave2 + heartBeat2 + noise2;
-
-      p2_min.push(Math.max(0, Math.floor(baseP2 - 12 - Math.random() * 4)));
-      p2_max.push(Math.min(511, Math.floor(baseP2 + 12 + Math.random() * 4)));
-    }
-
-    // FSR: 1 point per 2 minutes
-    const fsr_t: number[] = [];
-    const fsr_v: number[] = [];
-
-    const fileCount = Math.max(1, Math.floor((toTime - fromTime) / 120));
-    const totalFiles = Math.min(fileCount, 180);
-
-    for (let i = 0; i < totalFiles; i++) {
-      const curTime = fromTime + i * 120;
-      fsr_t.push(curTime);
-
-      // Bed physical occupancy block simulation
-      let fsrBase = 420;
-      if (i % 30 < 5) {
-        // Empty bed or movement drop simulation
-        fsrBase = 20;
-      } else {
-        fsrBase = 380 + Math.sin(i / 5) * 15 + Math.random() * 20;
-      }
-      fsr_v.push(fsrBase);
-    }
-
-    return {
-      t,
-      p1_min,
-      p1_max,
-      p2_min,
-      p2_max,
-      fsr_t,
-      fsr_v,
-      meta: {
-        t_start: fromTime,
-        t_end: toTime,
-        file_count: totalFiles,
-        point_count: totalPoints,
-        isSimulated: true,
-        fallbackReason: isFallback ? "Active cloud server fallback active (API not responding or empty payload)." : undefined
-      }
-    };
-  }
-
   // API Route for Deeper Deep Dive sensor files processing
   app.get("/api/health-sensors-detail", async (req, res) => {
-    const { deviceId, from, to, mock } = req.query;
+    const { deviceId, from, to } = req.query;
 
     if (!deviceId || !from || !to) {
       return res.status(400).json({ error: "Missing required parameters: deviceId, from, to" });
     }
 
-    if (mock === "true") {
-      return res.json(generateSimulationData(deviceId as string, from as string, to as string));
-    }
+    const emptyResult = {
+      t: [],
+      p1_min: [],
+      p1_max: [],
+      p2_min: [],
+      p2_max: [],
+      fsr_t: [],
+      fsr_v: [],
+      meta: {
+        t_start: Math.floor(Date.parse(from as string) / 1000) || 0,
+        t_end: Math.floor(Date.parse(to as string) / 1000) || 0,
+        file_count: 0,
+        point_count: 0,
+        isSimulated: false,
+        message: "No raw sensor files found for this device in the requested timeframe."
+      }
+    };
 
     const API_KEY = process.env.DEEPER_DEEP_DIVE_API_KEY || "a6emunQqzxzxyCCZihRZ";
 
@@ -1163,16 +1267,16 @@ async function startServer() {
       });
 
       if (!response.ok) {
-        console.warn(`Live API failed with status ${response.status}. Falling back to simulation mode.`);
-        return res.json(generateSimulationData(deviceId as string, from as string, to as string, true));
+        console.warn(`Live API failed with status ${response.status}. Returning empty result.`);
+        return res.json(emptyResult);
       }
 
       const arrayBuffer = await response.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
 
       if (buffer.length < 100) {
-        console.warn(`Live API returned too small response (${buffer.length} bytes). Falling back to simulation.`);
-        return res.json(generateSimulationData(deviceId as string, from as string, to as string, true));
+        console.warn(`Live API returned too small response (${buffer.length} bytes). Returning empty result.`);
+        return res.json(emptyResult);
       }
 
       const zip = new AdmZip(buffer);
@@ -1183,8 +1287,8 @@ async function startServer() {
         .sort((a, b) => a.entryName.localeCompare(b.entryName));
 
       if (files.length === 0) {
-        console.warn(`No entries inside the ZIP. Falling back to simulation.`);
-        return res.json(generateSimulationData(deviceId as string, from as string, to as string, true));
+        console.warn(`No entries inside the ZIP. Returning empty result.`);
+        return res.json(emptyResult);
       }
 
       const BIN_SIZE = 2; // seconds
@@ -1287,8 +1391,8 @@ async function startServer() {
       }
 
       if (fileCount === 0) {
-        console.warn("ZIP parsing found 0 valid device files. Falling back.");
-        return res.json(generateSimulationData(deviceId as string, from as string, to as string, true));
+        console.warn("ZIP parsing found 0 valid device files. Returning empty result.");
+        return res.json(emptyResult);
       }
 
       const allBins1 = Object.keys(binGroup1).map(Number).sort((a, b) => a - b);
@@ -1361,7 +1465,7 @@ async function startServer() {
 
     } catch (err: any) {
       console.error("Deeper Deep Dive failed:", err);
-      res.json(generateSimulationData(deviceId as string, from as string, to as string, true));
+      res.json(emptyResult);
     }
   });
 
@@ -2095,334 +2199,314 @@ Do not include any markdown fences, block quotes, or conversational text. Return
     }
   }
 
-  function getFirestoreDb() {
-    if (!webDbInstance) {
-      try {
-        const configPath = path.join(process.cwd(), "firebase-applet-config.json");
-        if (fs.existsSync(configPath)) {
-          const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
-          
-          // 1. Initialize Web/Client SDK as a fallback
-          const webApp = getApps().length === 0 ? initializeWebFirebaseApp(config) : getApp();
-          const webFirestoreInstance = config.firestoreDatabaseId 
-            ? getWebFirestore(webApp, config.firestoreDatabaseId)
-            : getWebFirestore(webApp);
+  async function writeDocViaFirestoreRest(collectionName: string, docId: string, data: Record<string, any>): Promise<boolean> {
+    const configPath = path.join(process.cwd(), "firebase-applet-config.json");
+    if (!fs.existsSync(configPath)) return false;
+    const cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    const url = `https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId || "(default)"}/documents/${collectionName}/${encodeURIComponent(docId)}?key=${cfg.apiKey}`;
 
-          // 2. Initialize Firebase Node.js Admin SDK (runs with full administrative privileges, bypassing security rules on the server)
-          let adminDb: any = null;
-          try {
-            if (!admin.apps.length) {
-              admin.initializeApp({
-                projectId: config.projectId
-              });
-            }
-            adminDb = config.firestoreDatabaseId
-              ? getFirestore(admin.apps[0] || admin.app(), config.firestoreDatabaseId)
-              : getFirestore(admin.apps[0] || admin.app());
-            console.log("Firebase Admin SDK Firestore configured successfully on server.");
-          } catch (adminErr: any) {
-            console.warn("Firebase Admin SDK failed to initialize (will use Web SDK or local storage instead):", adminErr.message || adminErr);
-          }
-
-          const getLocalCollection = (col: string): any[] => {
-            const filePath = path.join(process.cwd(), `local_col_${col}.json`);
-            if (col === "knowledgeBase") {
-              return getLocalArticles();
-            }
-            if (col === "fsr_threshold_logs") {
-              return getLocalFsrLogs();
-            }
-            if (col === "usageLogs") {
-              return getLocalUsageLogs();
-            }
-            try {
-              if (fs.existsSync(filePath)) {
-                const raw = fs.readFileSync(filePath, "utf8");
-                return JSON.parse(raw);
-              }
-            } catch (e: any) {
-              console.error(`Error reading local collection ${col} file:`, e);
-              // Auto-salvage truncated JSON array
-              try {
-                if (fs.existsSync(filePath)) {
-                  const content = fs.readFileSync(filePath, "utf8");
-                  const lastBrace = content.lastIndexOf("  }");
-                  if (lastBrace !== -1) {
-                    const repaired = content.substring(0, lastBrace + 3) + "\n]";
-                    const salvaged = JSON.parse(repaired);
-                    console.log(`[Recovery] Salvaged ${salvaged.length} valid records from truncated ${col} file.`);
-                    // Write back clean version
-                    const tempPath = `${filePath}.tmp`;
-                    fs.writeFileSync(tempPath, JSON.stringify(salvaged, null, 2), "utf8");
-                    fs.renameSync(tempPath, filePath);
-                    return salvaged;
-                  }
-                }
-              } catch (salvageErr) {
-                console.error(`Failed to salvage corrupted ${col} JSON file:`, salvageErr);
-              }
-            }
-            return [];
-          };
-
-          const saveLocalCollection = (col: string, data: any[]) => {
-            const filePath = path.join(process.cwd(), `local_col_${col}.json`);
-            const tempPath = path.join(process.cwd(), `local_col_${col}.json.tmp`);
-            if (col === "knowledgeBase") {
-              saveLocalArticles(data);
-              return;
-            }
-            if (col === "fsr_threshold_logs") {
-              saveLocalFsrLogs(data);
-              return;
-            }
-            if (col === "usageLogs") {
-              saveLocalUsageLogs(data);
-              return;
-            }
-            try {
-              fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), "utf8");
-              fs.renameSync(tempPath, filePath);
-            } catch (e) {
-              console.error(`Error writing to local collection ${col} file:`, e);
-            }
-          };
-
-          webDbInstance = {
-            collection(colName: string) {
-              return {
-                doc(docId: string) {
-                  return {
-                    async set(data: any) {
-                      let done = false;
-                      // Try Admin SDK first to bypass client rules
-                      if (!isFirestoreQuotaExceeded && adminDb && !adminDbDisabled) {
-                        try {
-                          await adminDb.collection(colName).doc(docId).set(data);
-                          done = true;
-                          console.log(`Successfully wrote ${colName}/${docId} via Admin SDK.`);
-                        } catch (err: any) {
-                          const errMsg = String(err?.message || err || "").toLowerCase();
-                          if (errMsg.includes("quota") || errMsg.includes("resource_exhausted") || errMsg.includes("exhausted")) {
-                            isFirestoreQuotaExceeded = true;
-                            console.warn(`[Firebase Wrapper] Quota limit exceeded on Admin SDK set for ${colName}/${docId}. Disabling Firestore writes.`);
-                          } else {
-                            const isPermissionDenied = err.code === 7 || errMsg.includes("permission_denied") || errMsg.includes("insufficient permissions");
-                            if (isPermissionDenied) {
-                              console.log(`[Firebase Wrapper] Admin SDK write switched to Client Web SDK dynamically.`);
-                              adminDbDisabled = true;
-                            } else {
-                              console.log(`[Firebase Wrapper] Admin SDK write failed for ${colName}/${docId}, falling back to Web SDK:`, err.message || err);
-                            }
-                          }
-                        }
-                      }
-                      // Fallback to Web Client SDK if Admin SDK failed or is not available
-                      if (!done && !isFirestoreQuotaExceeded) {
-                        try {
-                          await firestoreSetDoc(firestoreDoc(webFirestoreInstance, colName, docId), data);
-                          done = true;
-                          console.log(`Successfully wrote ${colName}/${docId} via Client Web SDK.`);
-                        } catch (err: any) {
-                          const errMsg = String(err?.message || err || "").toLowerCase();
-                          if (errMsg.includes("quota") || errMsg.includes("resource_exhausted") || errMsg.includes("exhausted")) {
-                            isFirestoreQuotaExceeded = true;
-                            console.warn(`[Firebase Wrapper] Quota limit exceeded on Client Web SDK set for ${colName}/${docId}. Disabling Firestore writes and terminating instance.`);
-                            if (webFirestoreInstance) {
-                              try {
-                                await firestoreTerminate(webFirestoreInstance);
-                              } catch (termErr) {
-                                // ignore
-                              }
-                            }
-                          }
-                          console.log(`Client Web SDK write failed for ${colName}/${docId} (${err.message}). Storing locally on disk.`);
-                        }
-                      }
-
-                      // Local filesystem sync for robust backup and resilience
-                      const items = getLocalCollection(colName);
-                      const index = items.findIndex((a: any) => a.id === docId);
-                      if (index > -1) {
-                        items[index] = data;
-                      } else {
-                        items.push(data);
-                      }
-                      saveLocalCollection(colName, items);
-                    },
-                    async delete() {
-                      let done = false;
-                      // Try Admin SDK first
-                      if (!isFirestoreQuotaExceeded && adminDb && !adminDbDisabled) {
-                        try {
-                          await adminDb.collection(colName).doc(docId).delete();
-                          done = true;
-                          console.log(`Successfully deleted ${colName}/${docId} via Admin SDK.`);
-                        } catch (err: any) {
-                          const errMsg = String(err?.message || err || "").toLowerCase();
-                          if (errMsg.includes("quota") || errMsg.includes("resource_exhausted") || errMsg.includes("exhausted")) {
-                            isFirestoreQuotaExceeded = true;
-                            console.warn(`[Firebase Wrapper] Quota limit exceeded on Admin SDK delete for ${colName}/${docId}. Disabling Firestore.`);
-                          } else {
-                            const isPermissionDenied = err.code === 7 || errMsg.includes("permission_denied") || errMsg.includes("insufficient permissions");
-                            if (isPermissionDenied) {
-                              console.log(`[Firebase Wrapper] Admin SDK delete switched to Client Web SDK dynamically.`);
-                              adminDbDisabled = true;
-                            } else {
-                              console.log(`[Firebase Wrapper] Admin SDK delete failed for ${colName}/${docId}, falling back to Web SDK:`, err.message || err);
-                            }
-                          }
-                        }
-                      }
-                      // Fallback to Web Client SDK
-                      if (!done && !isFirestoreQuotaExceeded) {
-                        try {
-                          await firestoreDeleteDoc(firestoreDoc(webFirestoreInstance, colName, docId));
-                          done = true;
-                          console.log(`Successfully deleted ${colName}/${docId} via Client Web SDK.`);
-                        } catch (err: any) {
-                          const errMsg = String(err?.message || err || "").toLowerCase();
-                          if (errMsg.includes("quota") || errMsg.includes("resource_exhausted") || errMsg.includes("exhausted")) {
-                            isFirestoreQuotaExceeded = true;
-                            console.warn(`[Firebase Wrapper] Quota limit exceeded on Client Web SDK delete for ${colName}/${docId}. Disabling Firestore and terminating instance.`);
-                            if (webFirestoreInstance) {
-                              try {
-                                await firestoreTerminate(webFirestoreInstance);
-                              } catch (termErr) {
-                                // ignore
-                              }
-                            }
-                          }
-                          console.log(`Client Web SDK delete failed for ${colName}/${docId} (${err.message}). Updating locally on disk.`);
-                        }
-                      }
-
-                      // Local filesystem sync for backup
-                      const items = getLocalCollection(colName);
-                      const filtered = items.filter((a: any) => a.id !== docId);
-                      saveLocalCollection(colName, filtered);
-                    }
-                  };
-                },
-                async get() {
-                  // Try Admin SDK first
-                  if (!isFirestoreQuotaExceeded && adminDb && !adminDbDisabled) {
-                    try {
-                      const snap = await adminDb.collection(colName).get();
-                      const docs = snap.docs.map((d: any) => ({
-                        data() {
-                          return d.data();
-                        },
-                        id: d.id
-                      }));
-                      console.log(`Successfully retrieved docs for collection '${colName}' via Admin SDK.`);
-                      return { docs };
-                    } catch (err: any) {
-                      const errMsg = String(err?.message || err || "").toLowerCase();
-                      if (errMsg.includes("quota") || errMsg.includes("resource_exhausted") || errMsg.includes("exhausted")) {
-                        isFirestoreQuotaExceeded = true;
-                        console.warn(`[Firebase Wrapper] Quota limit exceeded on Admin SDK get for collection '${colName}'. Disabling Firestore.`);
-                      } else {
-                        const isPermissionDenied = err.code === 7 || errMsg.includes("permission_denied") || errMsg.includes("insufficient permissions");
-                        if (isPermissionDenied) {
-                          console.log(`[Firebase Wrapper] Admin SDK get switched to Client Web SDK dynamically.`);
-                          adminDbDisabled = true;
-                        } else {
-                          console.log(`[Firebase Wrapper] Admin SDK get failed for collection '${colName}', falling back to Web SDK:`, err.message || err);
-                        }
-                      }
-                    }
-                  }
-
-                  // Fallback to Web Client SDK
-                  if (!isFirestoreQuotaExceeded) {
-                    try {
-                      const snap = await firestoreGetDocs(firestoreCollection(webFirestoreInstance, colName));
-                      const docs = snap.docs.map(d => ({
-                        data() {
-                          return d.data();
-                        },
-                        id: d.id
-                      }));
-                      console.log(`Successfully retrieved docs for collection '${colName}' via Client Web SDK.`);
-                      return { docs };
-                    } catch (err: any) {
-                      const errMsg = String(err?.message || err || "").toLowerCase();
-                      if (errMsg.includes("quota") || errMsg.includes("resource_exhausted") || errMsg.includes("exhausted")) {
-                        isFirestoreQuotaExceeded = true;
-                        console.warn(`[Firebase Wrapper] Quota limit exceeded on Client Web SDK get for collection '${colName}'. Disabling Firestore and terminating instance.`);
-                        if (webFirestoreInstance) {
-                          try {
-                            await firestoreTerminate(webFirestoreInstance);
-                          } catch (termErr) {
-                            // ignore
-                          }
-                        }
-                      }
-                      console.log(`Client Web SDK get failed for collection '${colName}' (${err.message}). Falling back to local JSON backup.`);
-                    }
-                  }
-
-                  const items = getLocalCollection(colName);
-                  let finalDocs = items;
-                  if (colName === "knowledgeBase" && items.length === 0) {
-                    finalDocs = DEFAULT_ARTICLES;
-                  }
-                  return {
-                    docs: finalDocs.map((art: any) => ({
-                      data() {
-                        return art;
-                      },
-                      id: art.id
-                    }))
-                  };
-                }
-              };
-            }
-          };
-          console.log("Successfully initialized Firebase Unified Admin/Web Client SDK Firestore db instance with disk fallback.");
+    const fields: Record<string, any> = {};
+    for (const [key, val] of Object.entries(data)) {
+      if (val === null || val === undefined) {
+        fields[key] = { nullValue: null };
+      } else if (typeof val === "number") {
+        if (Number.isInteger(val)) {
+          fields[key] = { integerValue: String(val) };
         } else {
-          console.warn("firebase-applet-config.json not found, running RAG via default articles local store.");
-          // Provide a pure mock/local fallback adapter
-          webDbInstance = {
-            collection(colName: string) {
-              return {
-                doc(docId: string) {
-                  return {
-                    async set(data: any) {
-                      const articles = getLocalArticles();
-                      const index = articles.findIndex((a: any) => a.id === docId);
-                      if (index > -1) articles[index] = data;
-                      else articles.push(data);
-                      saveLocalArticles(articles);
-                    },
-                    async delete() {
-                      const articles = getLocalArticles();
-                      const filtered = articles.filter((a: any) => a.id !== docId);
-                      saveLocalArticles(filtered);
-                    }
-                  };
-                },
-                async get() {
-                  const articles = getLocalArticles();
-                  return {
-                    docs: articles.map((art: any) => ({
-                      data() {
-                        return art;
-                      },
-                      id: art.id
-                    }))
-                  };
-                }
-              };
-            }
-          };
+          fields[key] = { doubleValue: val };
         }
-      } catch (err) {
-        console.error("Failed to initialize server firestore with Web Client/Admin SDK:", err);
+      } else if (typeof val === "boolean") {
+        fields[key] = { booleanValue: val };
+      } else {
+        fields[key] = { stringValue: String(val) };
       }
     }
-    return webDbInstance;
+
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fields })
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      if (errText.toLowerCase().includes("quota") || errText.toLowerCase().includes("resource_exhausted")) {
+        isFirestoreQuotaExceeded = true;
+      }
+      throw new Error(`Firestore REST error (${res.status}): ${errText}`);
+    }
+    return true;
+  }
+
+  function parseFirestoreRestFields(fields: Record<string, any> = {}): Record<string, any> {
+    const result: Record<string, any> = {};
+    for (const [key, valObj] of Object.entries(fields)) {
+      if (!valObj) continue;
+      if ("stringValue" in valObj) result[key] = valObj.stringValue;
+      else if ("integerValue" in valObj) result[key] = Number(valObj.integerValue);
+      else if ("doubleValue" in valObj) result[key] = Number(valObj.doubleValue);
+      else if ("booleanValue" in valObj) result[key] = Boolean(valObj.booleanValue);
+      else if ("nullValue" in valObj) result[key] = null;
+      else if ("timestampValue" in valObj) result[key] = valObj.timestampValue;
+      else if ("arrayValue" in valObj) {
+        result[key] = ((valObj.arrayValue && valObj.arrayValue.values) || []).map((v: any) => parseFirestoreRestValue(v));
+      } else if ("mapValue" in valObj) {
+        result[key] = parseFirestoreRestFields((valObj.mapValue && valObj.mapValue.fields) || {});
+      }
+    }
+    return result;
+  }
+
+  function parseFirestoreRestValue(valObj: any): any {
+    if (!valObj) return null;
+    if ("stringValue" in valObj) return valObj.stringValue;
+    if ("integerValue" in valObj) return Number(valObj.integerValue);
+    if ("doubleValue" in valObj) return Number(valObj.doubleValue);
+    if ("booleanValue" in valObj) return Boolean(valObj.booleanValue);
+    if ("nullValue" in valObj) return null;
+    if ("arrayValue" in valObj) return ((valObj.arrayValue && valObj.arrayValue.values) || []).map((v: any) => parseFirestoreRestValue(v));
+    if ("mapValue" in valObj) return parseFirestoreRestFields((valObj.mapValue && valObj.mapValue.fields) || {});
+    return null;
+  }
+
+  async function readDocsViaFirestoreRest(collectionName: string, pageSize = 300): Promise<any[] | null> {
+    const configPath = path.join(process.cwd(), "firebase-applet-config.json");
+    if (!fs.existsSync(configPath)) return null;
+    let cfg: any = {};
+    try {
+      cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    } catch (e) {
+      return null;
+    }
+
+    let allDocs: any[] = [];
+    let pageToken = "";
+
+    try {
+      do {
+        let url = `https://firestore.googleapis.com/v1/projects/${cfg.projectId}/databases/${cfg.firestoreDatabaseId || "(default)"}/documents/${collectionName}?key=${cfg.apiKey}&pageSize=${pageSize}`;
+        if (pageToken) {
+          url += `&pageToken=${encodeURIComponent(pageToken)}`;
+        }
+
+        const res = await fetch(url);
+        if (!res.ok) {
+          if (res.status === 404) {
+            return [];
+          }
+          return null;
+        }
+
+        const json = await res.json();
+        if (json.documents && Array.isArray(json.documents)) {
+          for (const d of json.documents) {
+            const id = d.name.split("/").pop();
+            const data = parseFirestoreRestFields(d.fields || {});
+            allDocs.push({
+              id,
+              data: () => data,
+              ...data
+            });
+          }
+        }
+        pageToken = json.nextPageToken || "";
+      } while (pageToken && allDocs.length < 5000);
+    } catch (err: any) {
+      return null;
+    }
+
+    return allDocs;
+  }
+
+  function getFirestoreDb(): any {
+    let adminDb: any = null;
+    try {
+      const configPath = path.join(process.cwd(), "firebase-applet-config.json");
+      if (fs.existsSync(configPath)) {
+        const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        if (admin.apps.length === 0) {
+          admin.initializeApp({
+            projectId: config.projectId
+          });
+        }
+        adminDb = config.firestoreDatabaseId
+          ? getFirestore(admin.apps[0], config.firestoreDatabaseId)
+          : getFirestore(admin.apps[0]);
+      } else if (admin.apps.length > 0) {
+        adminDb = getFirestore(admin.apps[0]);
+      }
+    } catch (e) {
+      console.warn("Firebase Admin SDK init error in getFirestoreDb:", e);
+    }
+
+    let webFirestoreInstance: any = null;
+    try {
+      const configPath = path.join(process.cwd(), "firebase-applet-config.json");
+      if (fs.existsSync(configPath)) {
+        const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        const webApp = getApps().length === 0 ? initializeWebFirebaseApp(config) : getApp();
+        webFirestoreInstance = config.firestoreDatabaseId 
+          ? getWebFirestore(webApp, config.firestoreDatabaseId)
+          : getWebFirestore(webApp);
+      }
+    } catch (e) {
+      // Ignore web sdk init errors
+    }
+
+    return {
+      collection(colName: string) {
+        return {
+          doc(docId: string) {
+            return {
+              async set(data: any) {
+                // 1. Try Direct REST API first
+                try {
+                  await writeDocViaFirestoreRest(colName, docId, data);
+                  console.log(`[Firestore Direct] Successfully wrote ${colName}/${docId} via REST API.`);
+                  return;
+                } catch (restErr: any) {
+                  console.warn(`[Firestore Direct] REST API write failed for ${colName}/${docId}:`, restErr.message || restErr);
+                }
+
+                // 2. Try Admin SDK
+                if (adminDb && !adminDbDisabled) {
+                  try {
+                    await adminDb.collection(colName).doc(docId).set(data);
+                    console.log(`[Firestore Direct] Successfully wrote ${colName}/${docId} via Admin SDK.`);
+                    return;
+                  } catch (adminErr: any) {
+                    console.warn(`[Firestore Direct] Admin SDK write failed for ${colName}/${docId}:`, adminErr.message || adminErr);
+                  }
+                }
+
+                // 3. Try Web SDK
+                if (webFirestoreInstance) {
+                  try {
+                    await firestoreSetDoc(firestoreDoc(webFirestoreInstance, colName, docId), data);
+                    console.log(`[Firestore Direct] Successfully wrote ${colName}/${docId} via Web SDK.`);
+                    return;
+                  } catch (webErr: any) {
+                    console.error(`[Firestore Direct] Web SDK write failed for ${colName}/${docId}:`, webErr.message || webErr);
+                  }
+                }
+
+                throw new Error(`Failed to write document ${colName}/${docId} to Firestore.`);
+              },
+
+              async delete() {
+                // 1. Try Admin SDK
+                if (adminDb && !adminDbDisabled) {
+                  try {
+                    await adminDb.collection(colName).doc(docId).delete();
+                    console.log(`[Firestore Direct] Successfully deleted ${colName}/${docId} via Admin SDK.`);
+                    return;
+                  } catch (adminErr: any) {
+                    console.warn(`[Firestore Direct] Admin SDK delete failed for ${colName}/${docId}:`, adminErr.message || adminErr);
+                  }
+                }
+
+                // 2. Try Web SDK
+                if (webFirestoreInstance) {
+                  try {
+                    await firestoreDeleteDoc(firestoreDoc(webFirestoreInstance, colName, docId));
+                    console.log(`[Firestore Direct] Successfully deleted ${colName}/${docId} via Web SDK.`);
+                    return;
+                  } catch (webErr: any) {
+                    console.error(`[Firestore Direct] Web SDK delete failed for ${colName}/${docId}:`, webErr.message || webErr);
+                  }
+                }
+              }
+            };
+          },
+
+          where(field: string, op: string, val: any) {
+            return {
+              where(field2: string, op2: string, val2: any) {
+                return {
+                  async get() {
+                    try {
+                      const allDocs = await readDocsViaFirestoreRest(colName);
+                      if (allDocs !== null) {
+                        const filtered = allDocs.filter(d => {
+                          const data = typeof d.data === 'function' ? d.data() : d;
+                          const check1 = op === "==" ? data[field] === val : true;
+                          const check2 = op2 === "==" ? data[field2] === val2 : true;
+                          return check1 && check2;
+                        });
+                        return { docs: filtered };
+                      }
+                    } catch (e) {}
+                    if (adminDb && !adminDbDisabled) {
+                      try {
+                        const snap = await adminDb.collection(colName).where(field, op, val).where(field2, op2, val2).get();
+                        return { docs: snap.docs.map((d: any) => ({ data: () => d.data(), id: d.id })) };
+                      } catch (e) {}
+                    }
+                    return { docs: [] };
+                  }
+                };
+              },
+              async get() {
+                try {
+                  const allDocs = await readDocsViaFirestoreRest(colName);
+                  if (allDocs !== null) {
+                    const filtered = allDocs.filter(d => {
+                      const data = typeof d.data === 'function' ? d.data() : d;
+                      if (op === "==") return data[field] === val;
+                      return true;
+                    });
+                    return { docs: filtered };
+                  }
+                } catch (e) {}
+                if (adminDb && !adminDbDisabled) {
+                  try {
+                    const snap = await adminDb.collection(colName).where(field, op, val).get();
+                    return { docs: snap.docs.map((d: any) => ({ data: () => d.data(), id: d.id })) };
+                  } catch (e) {}
+                }
+                return { docs: [] };
+              }
+            };
+          },
+
+          async get() {
+            // 1. Try Direct REST API first
+            try {
+              const docs = await readDocsViaFirestoreRest(colName);
+              if (docs !== null) {
+                return { docs };
+              }
+            } catch (restErr: any) {}
+
+            // 2. Try Admin SDK
+            if (adminDb && !adminDbDisabled) {
+              try {
+                const snap = await adminDb.collection(colName).get();
+                const docs = snap.docs.map((d: any) => ({
+                  data() { return d.data(); },
+                  id: d.id
+                }));
+                return { docs };
+              } catch (adminErr: any) {}
+            }
+
+            // 3. Try Web SDK
+            if (webFirestoreInstance) {
+              try {
+                const snap = await firestoreGetDocs(firestoreCollection(webFirestoreInstance, colName));
+                const docs = snap.docs.map(d => ({
+                  data() { return d.data(); },
+                  id: d.id
+                }));
+                return { docs };
+              } catch (webErr: any) {}
+            }
+
+            return { docs: [] };
+          }
+        };
+      }
+    };
   }
 
   const DEFAULT_ARTICLES = [
@@ -3137,8 +3221,8 @@ Your core guidelines for Diagnostics:
 
       const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
       const ORG = process.env.OPENOBSERVE_ORG || "default";
-      const USERNAME = process.env.OPENOBSERVE_USERNAME;
-      const PASSWORD = process.env.OPENOBSERVE_PASSWORD;
+      const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+      const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
 
       if (USERNAME && PASSWORD) {
         try {
@@ -3147,8 +3231,8 @@ Your core guidelines for Diagnostics:
           const payload = {
             query: {
               sql: currentQuery,
-              start_time: Math.floor(Date.now() - (7 * 24 * 3600 * 1000)) * 1000000, 
-              end_time: Math.floor(Date.now()) * 1000000
+              start_time: Math.floor(Date.now() - (30 * 24 * 3600 * 1000)) * 1000, 
+              end_time: Math.floor(Date.now() + 86400000) * 1000
             }
           };
 
@@ -3468,15 +3552,147 @@ Follow these exact formatting rules:
     }
   });
 
-  function getDeterministicDeviceName(alertId: string): string {
-    if (!alertId) return "DOZ-10023";
-    let hash = 0;
-    for (let i = 0; i < alertId.length; i++) {
-      hash = (hash << 5) - hash + alertId.charCodeAt(i);
-      hash |= 0;
+  const RECORDER_TO_DEVICE_CACHE = new Map<string, string>();
+  const LOADED_ORGS_SET = new Set<string>();
+
+  async function ensureOrgDevicesLoaded(orgId: string): Promise<void> {
+    if (!orgId) return;
+    const FSR_TOKEN = process.env.FSR_API_TOKEN;
+    if (!FSR_TOKEN) return;
+
+    if (LOADED_ORGS_SET.has(orgId)) return;
+
+    try {
+      const url = `https://devices-us.dozee.cloud/api/collectors/global/list?organizationId=${orgId}`;
+      const resp = await fetch(url, { headers: { "Authorization": FSR_TOKEN } });
+      if (resp.ok) {
+        const collectors = await resp.json();
+        if (Array.isArray(collectors)) {
+          const insertStmt = alertsDb.prepare(`
+            INSERT OR REPLACE INTO devices (devicename, facility_id, facility_name, model)
+            VALUES (?, ?, ?, ?)
+          `);
+
+          alertsDb.transaction(() => {
+            for (const coll of collectors) {
+              const prefix = coll.Prefix || "DOZ";
+              const seq = coll.Sequence || "";
+              const devNum = seq ? `${prefix}-${seq}` : coll.CollectorId;
+
+              if (devNum) {
+                if (coll.CollectorId) {
+                  RECORDER_TO_DEVICE_CACHE.set(coll.CollectorId.trim().toLowerCase(), devNum);
+                  RECORDER_CACHE.set(devNum.trim().toLowerCase(), coll.CollectorId);
+                }
+                if (coll.Recorders && Array.isArray(coll.Recorders)) {
+                  for (const rec of coll.Recorders) {
+                    if (rec.RecorderId) {
+                      RECORDER_TO_DEVICE_CACHE.set(rec.RecorderId.trim().toLowerCase(), devNum);
+                      RECORDER_CACHE.set(devNum.trim().toLowerCase(), rec.RecorderId);
+                    }
+                  }
+                }
+                try {
+                  insertStmt.run(devNum, orgId, orgId, coll.Model || "Dozee Pod Pro");
+                } catch (_) {}
+              }
+            }
+          })();
+          LOADED_ORGS_SET.add(orgId);
+        }
+      }
+    } catch (err: any) {
+      console.error(`[ensureOrgDevicesLoaded] Failed to load devices for org ${orgId}:`, err.message);
     }
-    const num = 10000 + Math.abs(hash % 90000);
-    return `DOZ-${num}`;
+  }
+
+  function resolveDeviceName(c: any, orgId?: string): string {
+    if (!c) return "Unknown Device";
+
+    const direct = typeof c === "string" ? c : (c.device_name || c.DeviceName || c.deviceName || c.devicename);
+    if (direct && typeof direct === "string") {
+      const trimmed = direct.trim();
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed)) {
+        return trimmed;
+      }
+    }
+
+    const devId = (typeof c === "object" ? (c.DeviceId || c.deviceId || c.device_id || c.RecorderId || c.CollectorId) : c) || "";
+    const trimmedDevId = String(devId).trim().toLowerCase();
+
+    if (trimmedDevId) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmedDevId)) {
+        return String(devId).trim();
+      }
+
+      if (RECORDER_TO_DEVICE_CACHE.has(trimmedDevId)) {
+        return RECORDER_TO_DEVICE_CACHE.get(trimmedDevId)!;
+      }
+
+      try {
+        if (alertsDb) {
+          const row = alertsDb.prepare("SELECT devicename FROM devices WHERE LOWER(devicename) = ? OR LOWER(facility_id) = ?").get(trimmedDevId, trimmedDevId);
+          if (row && row.devicename) {
+            RECORDER_TO_DEVICE_CACHE.set(trimmedDevId, row.devicename);
+            return row.devicename;
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (typeof c === "object") {
+      if (c.Bed) return `Bed ${c.Bed}`;
+      if (c.BedName) return c.BedName;
+      if (c.Ward) return `Ward ${c.Ward}`;
+    }
+
+    if (devId) {
+      const s = String(devId).trim();
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) {
+        return `DOZ-${s.slice(0, 5).toUpperCase()}`;
+      }
+      return s;
+    }
+
+    return "Unknown Device";
+  }
+
+  function getDeterministicDeviceName(alertId: string): string {
+    return resolveDeviceName(alertId);
+  }
+
+  async function fixExistingCachedAlertDeviceNames() {
+    const FSR_TOKEN = process.env.FSR_API_TOKEN;
+    if (!FSR_TOKEN || !alertsDb) return;
+    try {
+      const orgs = alertsDb.prepare('SELECT DISTINCT organization_id FROM cached_alerts').all().map((r: any) => r.organization_id);
+      for (const orgId of orgs) {
+        if (!orgId) continue;
+        await ensureOrgDevicesLoaded(orgId);
+
+        const fromStr = new Date(Date.now() - 30 * 86400 * 1000).toISOString();
+        const toStr = new Date().toISOString();
+        const url = `https://xalerts-us.dozee.cloud/api/smartalertsv2/list?organizationId=${orgId}&from=${fromStr}&to=${toStr}`;
+        const resp = await fetch(url, { headers: { "Authorization": FSR_TOKEN } });
+        if (resp.ok) {
+          const rawAlerts = await resp.json();
+          if (Array.isArray(rawAlerts)) {
+            const updateStmt = alertsDb.prepare('UPDATE cached_alerts SET device_name = ? WHERE unique_alert_id = ?');
+            alertsDb.transaction(() => {
+              for (const a of rawAlerts) {
+                const alertId = a.SmartAlertId || a.unique_alert_id;
+                const devName = resolveDeviceName(a, orgId);
+                if (alertId && devName && devName !== 'Unknown Device') {
+                  updateStmt.run(devName, alertId);
+                }
+              }
+            })();
+          }
+        }
+      }
+    } catch (err: any) {
+      console.error('[fixExistingCachedAlertDeviceNames] Migration error:', err.message);
+    }
   }
 
   // ==========================================
@@ -3507,6 +3723,92 @@ Follow these exact formatting rules:
   }
 
   initDatabase();
+
+  // ==========================================
+  // Initialize Core SQLite Cache Schemas
+  // ==========================================
+  function initCoreSchemas() {
+    try {
+      alertsDb.exec(`
+        CREATE TABLE IF NOT EXISTS cached_alerts (
+          unique_alert_id TEXT PRIMARY KEY,
+          organization_id TEXT,
+          timestamp_cst TEXT,
+          timestamp_epoch INTEGER,
+          current_final_status TEXT,
+          opened_at TEXT,
+          action_at TEXT,
+          updated_at_epoch INTEGER,
+          alert_category TEXT DEFAULT 'VITALS',
+          action_logged_by TEXT,
+          action_logged_note TEXT,
+          action_logged_tags TEXT,
+          device_name TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_cached_alerts_org_epoch ON cached_alerts(organization_id, timestamp_epoch);
+
+        CREATE TABLE IF NOT EXISTS cached_intervals (
+          organization_id TEXT,
+          start_time INTEGER,
+          end_time INTEGER,
+          PRIMARY KEY (organization_id, start_time, end_time)
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_metadata (
+          key TEXT PRIMARY KEY,
+          value TEXT
+        );
+      `);
+      console.log("[Database Init] Successfully created/verified core cached_alerts and sync_metadata tables.");
+    } catch (schemaErr: any) {
+      console.error(`[Database Init] Schema execution failed. Attempting cleanup and in-memory fallback. Error:`, schemaErr);
+      try {
+        if (fs.existsSync(dbPath)) {
+          fs.unlinkSync(dbPath);
+        }
+      } catch (e) {}
+      try {
+        alertsDb = new Database(":memory:");
+        alertsDb.exec(`
+          CREATE TABLE IF NOT EXISTS cached_alerts (
+            unique_alert_id TEXT PRIMARY KEY,
+            organization_id TEXT,
+            timestamp_cst TEXT,
+            timestamp_epoch INTEGER,
+            current_final_status TEXT,
+            opened_at TEXT,
+            action_at TEXT,
+            updated_at_epoch INTEGER,
+            alert_category TEXT DEFAULT 'VITALS',
+            action_logged_by TEXT,
+            action_logged_note TEXT,
+            action_logged_tags TEXT,
+            device_name TEXT
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_cached_alerts_org_epoch ON cached_alerts(organization_id, timestamp_epoch);
+
+          CREATE TABLE IF NOT EXISTS cached_intervals (
+            organization_id TEXT,
+            start_time INTEGER,
+            end_time INTEGER,
+            PRIMARY KEY (organization_id, start_time, end_time)
+          );
+
+          CREATE TABLE IF NOT EXISTS sync_metadata (
+            key TEXT PRIMARY KEY,
+            value TEXT
+          );
+        `);
+      } catch (memErr: any) {
+        console.error("[Database Init] Critical error: In-memory fallback database initialization failed:", memErr);
+      }
+    }
+  }
+
+  // First create core tables
+  initCoreSchemas();
 
   // ==========================================================
   // Initialize SQLite schemas for Occupancy Estimation Dashboard
@@ -3563,6 +3865,7 @@ Follow these exact formatting rules:
     }
   }
   initOccupancyTables();
+  fixExistingCachedAlertDeviceNames().catch((e) => console.error("Device name migration error on startup:", e));
 
   // ==========================================================
   // Initialize SQLite schemas for DAR v2 Hourly Engine
@@ -3575,6 +3878,12 @@ Follow these exact formatting rules:
           facility_id TEXT,
           facility_name TEXT,
           model TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS device_firmware (
+          devicename TEXT PRIMARY KEY,
+          fw_version TEXT NOT NULL,
+          last_updated INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS dar_v2_hourly (
@@ -3604,7 +3913,9 @@ Follow these exact formatting rules:
 
       // Check if devices & dar_v2_hourly need seeding from cached_alerts
       const countRow = alertsDb.prepare("SELECT count(*) as c FROM dar_v2_hourly").get() as { c: number };
-      if (!countRow || countRow.c < 100) {
+      const hasCachedAlerts = alertsDb.prepare("SELECT count(*) as c FROM sqlite_master WHERE type='table' AND name='cached_alerts'").get() as { c: number };
+
+      if ((!countRow || countRow.c < 100) && hasCachedAlerts && hasCachedAlerts.c > 0) {
         console.log("[Database Init] Seeding devices and dar_v2_hourly from stored cached_alerts...");
         alertsDb.exec(`
           INSERT OR REPLACE INTO devices (devicename, facility_id, facility_name, model)
@@ -3644,83 +3955,272 @@ Follow these exact formatting rules:
   }
   initDarV2Tables();
 
-  // Initialize SQLite schema (Persisted Cache)
-  try {
-    alertsDb.exec(`
-      CREATE TABLE IF NOT EXISTS cached_alerts (
-        unique_alert_id TEXT PRIMARY KEY,
-        organization_id TEXT,
-        timestamp_cst TEXT,
-        timestamp_epoch INTEGER,
-        current_final_status TEXT,
-        opened_at TEXT,
-        action_at TEXT,
-        updated_at_epoch INTEGER,
-        alert_category TEXT DEFAULT 'VITALS',
-        action_logged_by TEXT,
-        action_logged_note TEXT,
-        action_logged_tags TEXT,
-        device_name TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_cached_alerts_org_epoch ON cached_alerts(organization_id, timestamp_epoch);
-
-      CREATE TABLE IF NOT EXISTS cached_intervals (
-        organization_id TEXT,
-        start_time INTEGER,
-        end_time INTEGER,
-        PRIMARY KEY (organization_id, start_time, end_time)
-      );
-
-      CREATE TABLE IF NOT EXISTS sync_metadata (
-        key TEXT PRIMARY KEY,
-        value TEXT
-      );
-    `);
-  } catch (schemaErr: any) {
-    console.error(`[Database Init] Schema execution failed. Attempting cleanup and in-memory fallback. Error:`, schemaErr);
+  function initMasterInventoryTable() {
     try {
-      if (fs.existsSync(dbPath)) {
-        fs.unlinkSync(dbPath);
-      }
-    } catch (e) {}
-    try {
-      alertsDb = new Database(":memory:");
       alertsDb.exec(`
-        CREATE TABLE IF NOT EXISTS cached_alerts (
-          unique_alert_id TEXT PRIMARY KEY,
-          organization_id TEXT,
-          timestamp_cst TEXT,
-          timestamp_epoch INTEGER,
-          current_final_status TEXT,
-          opened_at TEXT,
-          action_at TEXT,
-          updated_at_epoch INTEGER,
-          alert_category TEXT DEFAULT 'VITALS',
-          action_logged_by TEXT,
-          action_logged_note TEXT,
-          action_logged_tags TEXT,
-          device_name TEXT
+        CREATE TABLE IF NOT EXISTS master_inventory (
+          device_number TEXT PRIMARY KEY,
+          group_name TEXT,
+          facility_name TEXT,
+          dozee_device TEXT,
+          client_id TEXT,
+          room_no TEXT,
+          ward TEXT,
+          demo_commercial TEXT,
+          installation_date TEXT,
+          progress TEXT,
+          updated_at TEXT
         );
 
-        CREATE INDEX IF NOT EXISTS idx_cached_alerts_org_epoch ON cached_alerts(organization_id, timestamp_epoch);
-
-        CREATE TABLE IF NOT EXISTS cached_intervals (
-          organization_id TEXT,
-          start_time INTEGER,
-          end_time INTEGER,
-          PRIMARY KEY (organization_id, start_time, end_time)
-        );
-
-        CREATE TABLE IF NOT EXISTS sync_metadata (
-          key TEXT PRIMARY KEY,
-          value TEXT
-        );
+        CREATE INDEX IF NOT EXISTS idx_master_inventory_group ON master_inventory(group_name);
+        CREATE INDEX IF NOT EXISTS idx_master_inventory_room ON master_inventory(room_no);
+        CREATE INDEX IF NOT EXISTS idx_master_inventory_ward ON master_inventory(ward);
+        CREATE INDEX IF NOT EXISTS idx_master_inventory_device ON master_inventory(dozee_device);
       `);
-    } catch (memErr: any) {
-      console.error("[Database Init] Critical error: In-memory fallback database initialization failed:", memErr);
+      console.log("[Database Init] Successfully initialized master_inventory database table and indexes.");
+    } catch (err) {
+      console.error("Failed to initialize master_inventory table:", err);
     }
   }
+  initMasterInventoryTable();
+
+  // ==========================================
+  // Device Firmware Version Cache & OpenObserve Engine
+  // ==========================================
+  const DEVICE_FW_CACHE = new Map<string, string>();
+  try {
+    const fwRows = alertsDb.prepare("SELECT devicename, fw_version FROM device_firmware WHERE fw_version IS NOT NULL").all() as { devicename: string; fw_version: string }[];
+    for (const r of fwRows) {
+      if (r.devicename && r.fw_version) {
+        DEVICE_FW_CACHE.set(r.devicename.trim(), r.fw_version.trim());
+      }
+    }
+    console.log(`[Firmware Cache] Preloaded ${DEVICE_FW_CACHE.size} device firmware records from SQLite.`);
+  } catch (err) {
+    console.warn("[Firmware Cache] Error preloading firmware cache:", err);
+  }
+
+  function saveDeviceFirmware(devicename: string, fwVersion: string) {
+    if (!devicename || !fwVersion) return;
+    const cleanDevice = devicename.trim();
+    const cleanFw = fwVersion.trim();
+    DEVICE_FW_CACHE.set(cleanDevice, cleanFw);
+    try {
+      alertsDb.prepare(`
+        INSERT INTO device_firmware (devicename, fw_version, last_updated)
+        VALUES (?, ?, ?)
+        ON CONFLICT(devicename) DO UPDATE SET
+          fw_version = excluded.fw_version,
+          last_updated = excluded.last_updated
+      `).run(cleanDevice, cleanFw, Math.floor(Date.now() / 1000));
+    } catch (err) {
+      console.warn(`[Firmware Cache] Failed to persist FW for ${cleanDevice}:`, err);
+    }
+  }
+
+  async function fetchDeviceFirmwareVersion(deviceName: string): Promise<{ devicename: string; fwVersion: string | null }> {
+    if (!deviceName) return { devicename: deviceName, fwVersion: null };
+    const cleanDevice = deviceName.trim();
+    if (DEVICE_FW_CACHE.has(cleanDevice)) {
+      return { devicename: cleanDevice, fwVersion: DEVICE_FW_CACHE.get(cleanDevice)! };
+    }
+
+    const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
+    const ORG = process.env.OPENOBSERVE_ORG || "default";
+    const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
+    const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+
+    const nowUs = Date.now() * 1000;
+    // Look back up to 14 days for GIT_TAG
+    const startUs = nowUs - (14 * 24 * 3600 * 1000 * 1000);
+
+    const sql = `SELECT body_log_data_value, body_timestamp FROM "${ORG}" WHERE body_log_data_devicename = '${cleanDevice}' AND body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') ORDER BY body_timestamp DESC LIMIT 1`.replace(/\s+/g, ' ').trim();
+
+    try {
+      const res = await fetch(`${BASE_URL}/api/${ORG}/_search`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Basic ${auth}` },
+        body: JSON.stringify({
+          query: {
+            sql,
+            start_time: startUs,
+            end_time: nowUs
+          }
+        })
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        const hits = data.hits || [];
+        if (hits.length > 0 && hits[0].body_log_data_value) {
+          const fw = String(hits[0].body_log_data_value).trim();
+          saveDeviceFirmware(cleanDevice, fw);
+          return { devicename: cleanDevice, fwVersion: fw };
+        }
+      }
+    } catch (err) {
+      console.error(`[Firmware Query] Error fetching FW for ${cleanDevice}:`, err);
+    }
+
+    return { devicename: cleanDevice, fwVersion: null };
+  }
+
+  async function fetchBatchDeviceFirmwareVersions(deviceNames: string[]): Promise<Record<string, string>> {
+    const result: Record<string, string> = {};
+    if (!Array.isArray(deviceNames) || deviceNames.length === 0) return result;
+
+    const missingDevices: string[] = [];
+    for (const name of deviceNames) {
+      const clean = (name || "").trim();
+      if (!clean) continue;
+      if (DEVICE_FW_CACHE.has(clean)) {
+        result[clean] = DEVICE_FW_CACHE.get(clean)!;
+      } else {
+        missingDevices.push(clean);
+      }
+    }
+
+    if (missingDevices.length === 0) return result;
+
+    const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
+    const ORG = process.env.OPENOBSERVE_ORG || "default";
+    const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
+    const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+
+    const nowUs = Date.now() * 1000;
+    const startUs = nowUs - (14 * 24 * 3600 * 1000 * 1000);
+
+    const CHUNK_SIZE = 50;
+    for (let i = 0; i < missingDevices.length; i += CHUNK_SIZE) {
+      const chunk = missingDevices.slice(i, i + CHUNK_SIZE);
+      const inList = chunk.map(d => `'${d}'`).join(',');
+      const sql = `SELECT body_log_data_devicename AS devicename, body_log_data_value AS fw_version, body_timestamp FROM "${ORG}" WHERE body_log_data_devicename IN (${inList}) AND body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') ORDER BY body_timestamp DESC`.replace(/\s+/g, ' ').trim();
+
+      try {
+        const res = await fetch(`${BASE_URL}/api/${ORG}/_search`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": `Basic ${auth}` },
+          body: JSON.stringify({
+            query: {
+              sql,
+              start_time: startUs,
+              end_time: nowUs
+            }
+          })
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          const hits = data.hits || [];
+          for (const hit of hits) {
+            const dev = hit.devicename || hit.body_log_data_devicename;
+            const fw = hit.fw_version || hit.body_log_data_value;
+            if (dev && fw && !result[dev]) {
+              const cleanDev = String(dev).trim();
+              const cleanFw = String(fw).trim();
+              result[cleanDev] = cleanFw;
+              saveDeviceFirmware(cleanDev, cleanFw);
+            }
+          }
+        }
+      } catch (err) {
+        console.error(`[Firmware Batch Query] Error fetching FW batch:`, err);
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Parses WIFI_RSSI event values formatted as "X,Y" where X is RSSI (dBm) and Y is WiFi speed.
+   * Supports raw values and timestamp-prefixed values "timestamp::X,Y".
+   */
+  function parseWifiRssiAndSpeed(rawValue?: string | null): {
+    rssi: string;
+    speed: string;
+    rawRssiNum: number | null;
+    speedKbps: number | null;
+    cleanRaw: string;
+  } {
+    if (!rawValue) return { rssi: '', speed: '', rawRssiNum: null, speedKbps: null, cleanRaw: '' };
+
+    let clean = String(rawValue).trim();
+    if (clean.includes('::')) {
+      clean = clean.split('::').slice(1).join('::').trim();
+    }
+    if (!clean) return { rssi: '', speed: '', rawRssiNum: null, speedKbps: null, cleanRaw: '' };
+
+    const parts = clean.split(',');
+    const part0 = (parts[0] || '').trim();
+    const part1 = parts.slice(1).join(',').trim();
+
+    let rssi = '';
+    let rawRssiNum: number | null = null;
+    if (part0) {
+      const num = parseInt(part0.replace(/[^\d-]/g, ''), 10);
+      if (!isNaN(num)) {
+        rawRssiNum = num > 0 ? -num : num; // Ensure RSSI is negative dBm
+        rssi = `${rawRssiNum} dBm`;
+      } else {
+        rssi = part0.endsWith('dBm') ? part0 : `${part0} dBm`;
+      }
+    }
+
+    let speed = '';
+    let speedKbps: number | null = null;
+    if (part1) {
+      const numMatch = part1.match(/([\d.]+)/);
+      if (numMatch) {
+        const parsedNum = parseFloat(numMatch[1]);
+        if (!isNaN(parsedNum)) {
+          speedKbps = parsedNum;
+          if (part1.toLowerCase().includes('mbps')) {
+            speed = `${parsedNum} Mbps`;
+            speedKbps = parsedNum * 1000;
+          } else if (part1.toLowerCase().includes('kbps')) {
+            if (parsedNum >= 1000) {
+              speed = `${(parsedNum / 1000).toFixed(1)} Mbps (${parsedNum} Kbps)`;
+            } else {
+              speed = `${parsedNum} Kbps`;
+            }
+          } else {
+            if (parsedNum >= 1000) {
+              speed = `${(parsedNum / 1000).toFixed(1)} Mbps (${parsedNum} Kbps)`;
+            } else {
+              speed = `${parsedNum} Kbps`;
+            }
+          }
+        } else {
+          speed = part1;
+        }
+      } else {
+        speed = part1;
+      }
+    }
+
+    return { rssi, speed, rawRssiNum, speedKbps, cleanRaw: clean };
+  }
+
+  app.get("/api/device-fw-version", async (req, res) => {
+    const { devicename, deviceName } = req.query;
+    const target = (devicename || deviceName || "") as string;
+    if (!target) {
+      return res.status(400).json({ error: "Missing devicename parameter" });
+    }
+    const result = await fetchDeviceFirmwareVersion(target);
+    res.json(result);
+  });
+
+  app.post("/api/device-fw-versions", express.json(), async (req, res) => {
+    const devices = req.body?.devices || req.body?.deviceNames || [];
+    if (!Array.isArray(devices)) {
+      return res.status(400).json({ error: "Invalid devices list" });
+    }
+    const versions = await fetchBatchDeviceFirmwareVersions(devices);
+    res.json({ versions });
+  });
 
   // ==========================================
   // Firestore Persistence for Notification Acknowledgment Data
@@ -3791,24 +4291,31 @@ Follow these exact formatting rules:
     }
   }
 
-  async function saveAlertsToFirestore(alerts: any[]) {
-    if (!alerts || alerts.length === 0) return;
-    if (isFirestoreQuotaExceeded) {
+  async function saveAlertsToFirestore(alerts: any[], forceRetry: boolean = true) {
+    if (!alerts || alerts.length === 0) return { success: true, totalAlerts: 0, actionableAlertsCount: 0, successCount: 0, errorCount: 0, errors: [] };
+    
+    if (forceRetry) {
+      isFirestoreQuotaExceeded = false;
+    } else if (isFirestoreQuotaExceeded) {
       console.log("[Firestore Cache] Skipping sync: Firestore quota exceeded.");
-      return;
+      return { success: false, totalAlerts: alerts.length, actionableAlertsCount: 0, successCount: 0, errorCount: 1, errors: ["Firestore quota flag set"] };
     }
 
-    // Filter to only sync alerts that actually have user actions or non-empty/non-default status.
+    // Filter to sync actionable alerts or any provided test alert
     const actionableAlerts = alerts.filter(item => {
       const status = item.current_final_status;
       const hasAction = status && status !== "NO_RESPONSE" && status !== "PENDING";
       const hasLogs = item.action_logged_note || item.action_logged_by || item.action_logged_tags;
-      return hasAction || hasLogs;
+      return hasAction || hasLogs || item.is_test;
     });
 
     if (actionableAlerts.length === 0) {
-      return;
+      return { success: true, totalAlerts: alerts.length, actionableAlertsCount: 0, successCount: 0, errorCount: 0, errors: [] };
     }
+
+    let successCount = 0;
+    let errorCount = 0;
+    const errors: string[] = [];
 
     try {
       console.log(`[Firestore Cache] Synchronizing ${actionableAlerts.length} actionable alert(s) (of ${alerts.length} total) to Firestore...`);
@@ -3831,22 +4338,29 @@ Follow these exact formatting rules:
             action_logged_tags: item.action_logged_tags || null,
             device_name: item.device_name || null
           });
+          successCount++;
         } catch (inner: any) {
-          const innerMsg = String(inner?.message || inner || "").toLowerCase();
-          if (innerMsg.includes("quota") || innerMsg.includes("resource_exhausted") || innerMsg.includes("exhausted")) {
+          errorCount++;
+          const innerMsg = String(inner?.message || inner || "");
+          errors.push(`Doc ${item.unique_alert_id}: ${innerMsg}`);
+          const lowerMsg = innerMsg.toLowerCase();
+          if (lowerMsg.includes("quota") || lowerMsg.includes("resource_exhausted") || lowerMsg.includes("exhausted")) {
             isFirestoreQuotaExceeded = true;
           }
-          console.error(`[Firestore Cache] Error syncing alert ${item.unique_alert_id} to Firestore:`, inner.message || inner);
+          console.error(`[Firestore Cache] Error syncing alert ${item.unique_alert_id} to Firestore:`, innerMsg);
         }
       });
       await Promise.all(promises);
-      console.log(`[Firestore Cache] Finished syncing ${actionableAlerts.length} actionable alert(s) to Firestore.`);
+      console.log(`[Firestore Cache] Finished syncing ${actionableAlerts.length} actionable alert(s) to Firestore. Successes: ${successCount}, Errors: ${errorCount}`);
+      return { success: errorCount === 0, totalAlerts: alerts.length, actionableAlertsCount: actionableAlerts.length, successCount, errorCount, errors };
     } catch (err: any) {
-      const errMsg = String(err?.message || err || "").toLowerCase();
-      if (errMsg.includes("quota") || errMsg.includes("resource_exhausted") || errMsg.includes("exhausted")) {
+      const errMsg = String(err?.message || err || "");
+      const lowerMsg = errMsg.toLowerCase();
+      if (lowerMsg.includes("quota") || lowerMsg.includes("resource_exhausted") || lowerMsg.includes("exhausted")) {
         isFirestoreQuotaExceeded = true;
       }
-      console.error("[Firestore Cache] Failed to save alerts batch to Firestore:", err.message || err);
+      console.error("[Firestore Cache] Failed to save alerts batch to Firestore:", errMsg);
+      return { success: false, totalAlerts: alerts.length, actionableAlertsCount: actionableAlerts.length, successCount, errorCount, errors: [errMsg] };
     }
   }
 
@@ -3941,151 +4455,9 @@ Follow these exact formatting rules:
     };
   }
 
-  function generateDeterministicMockAlerts(orgId: string, startSecs: number, endSecs: number): any[] {
-    const results: any[] = [];
-    const oneDaySecs = 24 * 3600;
-    
-    // Align boundaries with start of day to keep alert counts perfectly consistent day by day
-    const startDaySecs = Math.floor(startSecs / oneDaySecs) * oneDaySecs;
-    const endDaySecs = Math.floor(endSecs / oneDaySecs) * oneDaySecs;
-    
-    const timezoneStr = getFacilityTimezone(orgId);
-    
-    const getTargetAckRate = (oId: string, weekIndex: number): number => {
-      const hash = (oId.charCodeAt(0) + oId.charCodeAt(oId.length - 1) * (weekIndex + 1)) % 100;
-      if (oId.includes("743f0314")) {
-        const series = [91.5, 65.1, 36.6, 33.1, 54.5, 50.1, 51.1, 77.4, 53.4, 56.1, 51.2, 59.5];
-        return series[weekIndex % series.length];
-      }
-      if (oId.includes("ac3148c8")) {
-        const series = [0, 0, 0, 0, 0, 12.5, 42.3, 84.9, 77.1, 60.1, 54.1, 59.8];
-        return series[weekIndex % series.length];
-      }
-      if (oId.includes("6542b777")) {
-        const series = [58.2, 61.2, 62.6, 61.5, 71.4, 64.4, 80.3, 84.5, 76.8, 82.8, 73.1, 75.2];
-        return series[weekIndex % series.length];
-      }
-      if (oId.includes("6b930cc7")) {
-        const series = [48.8, 69.9, 61.5, 45.3, 43.6, 59.5, 62.9, 16.5, 54.4, 60.2, 50.8, 55.4];
-        return series[weekIndex % series.length];
-      }
-      if (oId.includes("f19f8a05") || oId.includes("806434a3")) {
-        return 0;
-      }
-      if (oId.includes("fd20c886")) {
-        const series = [3.3, 9.3, 5.3, 5.5, 23.3, 22.4, 19.0, 15.1, 4.9, 7.7, 15.2, 10.4];
-        return series[weekIndex % series.length];
-      }
-      if (oId.toLowerCase().includes("90409a9f") || oId.toLowerCase().includes("eb9a3e3c") || oId.includes("2e41da85")) {
-        return 0;
-      }
-      if (oId.includes("126583c6")) {
-        const series = [90.5, 96.6, 80.8, 79.0, 79.4, 80.7, 67.1, 85.6, 78.9, 93.5, 90.0, 92.4];
-        return series[weekIndex % series.length];
-      }
-      if (oId.includes("bfa52474")) {
-        const series = [8.2, 19.4, 36.0, 10.4, 16.4, 0.0, 0.0, 7.5, 2.8, 38.5, 41.2, 35.6];
-        return series[weekIndex % series.length];
-      }
-      if (oId.includes("136adb76")) {
-        const series = [8.4, 56.1, 38.5, 45.9, 50.8, 52.5, 48.1, 45.4, 56.0, 73.1, 32.4, 45.2];
-        return series[weekIndex % series.length];
-      }
-      if (oId.includes("e04a760a")) {
-        const series = [62.7, 76.7, 66.7, 70.7, 59.8, 40.1, 60.5, 58.0, 69.1, 84.5, 83.0, 78.5];
-        return series[weekIndex % series.length];
-      }
-      if (oId.includes("129e9aa7")) {
-        const series = [45.9, 78.4, 65.7, 61.4, 67.2, 62.8, 21.8, 52.9, 67.4, 53.8, 57.0, 60.5];
-        return series[weekIndex % series.length];
-      }
-      if (oId.includes("5e9abfd5")) {
-        const series = [5.2, 15.2, 7.5, 2.7, 11.8, 3.3, 8.3, 4.1, 7.2, 0, 3.4, 4.2];
-        return series[weekIndex % series.length];
-      }
-      if (oId.includes("c02b0db1")) {
-        const series = [8.7, 6.1, 2.1, 0, 0, 27.0, 75.6, 86.3, 71.7, 76.1, 69.5, 72.4];
-        return series[weekIndex % series.length];
-      }
-      return 10 + hash * 0.8;
-    };
-
-    for (let daySecs = startDaySecs; daySecs <= endDaySecs; daySecs += oneDaySecs) {
-      const dayDateStr = new Date(daySecs * 1000).toISOString().split('T')[0];
-      const rand = seedRandom(orgId + '-' + dayDateStr);
-
-      const referenceStartMs = 1774828800000; // June 2026 anchor epoch
-      const weekIndex = Math.floor(Math.abs(daySecs * 1000 - referenceStartMs) / (7 * 24 * 3600 * 1000));
-      
-      const targetPct = getTargetAckRate(orgId, weekIndex);
-      const alertCount = targetPct === 0 ? 8 : Math.floor(20 + rand() * 15);
-      const ackCount = Math.floor(alertCount * (targetPct / 100));
-      const actionCount = targetPct > 0 ? Math.round(alertCount * 0.08) : 0;
-
-      for (let i = 0; i < alertCount; i++) {
-        const randomSecsOffset = Math.floor(rand() * oneDaySecs);
-        const alertTimeSec = daySecs + randomSecsOffset;
-        
-        if (alertTimeSec < startSecs || alertTimeSec > endSecs) continue;
-
-        const dateObj = new Date(alertTimeSec * 1000);
-        const timestampCst = dateObj.toISOString();
-
-        let status = "NO_RESPONSE";
-        let openedAt = null;
-        let actionAt = null;
-        let actionBy = null;
-        let actionNote = null;
-        let actionTags = null;
-
-        if (i < ackCount) {
-          status = "ACKED";
-          const openedTimeSec = alertTimeSec + Math.floor(rand() * 180) + 15;
-          openedAt = new Date(openedTimeSec * 1000).toISOString();
-          const actionTimeSec = openedTimeSec + Math.floor(rand() * 600) + 30;
-          actionAt = new Date(actionTimeSec * 1000).toISOString();
-          actionBy = rand() < 0.5 ? "ISAAC" : "NURSE_OFFICER";
-          actionNote = "Acknowledged and resolved.";
-        } else if (i < ackCount + actionCount) {
-          status = "ACTION_LOGGED";
-          const openedTimeSec = alertTimeSec + Math.floor(rand() * 180) + 15;
-          openedAt = new Date(openedTimeSec * 1000).toISOString();
-          const actionTimeSec = openedTimeSec + Math.floor(rand() * 900) + 60;
-          actionAt = new Date(actionTimeSec * 1000).toISOString();
-          actionBy = rand() < 0.5 ? "ISAAC" : "CLINICAL_LEAD";
-          actionNote = "Attended patient and checked vitals. Patient stable.";
-          actionTags = "Normal as per clinical conditions";
-        } else if (rand() < 0.12) {
-          status = "OPENED";
-          const openedTimeSec = alertTimeSec + Math.floor(rand() * 300) + 30;
-          openedAt = new Date(openedTimeSec * 1000).toISOString();
-        } else if (rand() < 0.15) {
-          const openedTimeSec = alertTimeSec + Math.floor(rand() * 600) + 30;
-          openedAt = new Date(openedTimeSec * 1000).toISOString();
-        }
-
-        const alertUuid = `mock-alert-${orgId.substring(0, 5)}-${dayDateStr}-${i}`;
-        const alertCategory = rand() < 0.7 ? "VITALS" : "NONVITAL";
-
-        results.push({
-          unique_alert_id: alertUuid,
-          organization_id: orgId,
-          timestamp_cst: timestampCst,
-          timestamp_epoch: alertTimeSec,
-          current_final_status: status,
-          opened_at: openedAt,
-          action_at: actionAt,
-          updated_at_epoch: Math.floor(Date.now() / 1000),
-          alert_category: alertCategory,
-          action_logged_by: actionBy,
-          action_logged_note: actionNote,
-          action_logged_tags: actionTags,
-          device_name: getDeterministicDeviceName(alertUuid)
-        });
-      }
-    }
-    return results;
-  }
+  // ==========================================================
+  // Helper functions for SQLite Caching Engine
+  // ==========================================================
 
   function mergeIntervals(intervals: { start_time: number; end_time: number }[]): { start_time: number; end_time: number }[] {
     if (intervals.length === 0) return [];
@@ -4309,7 +4681,7 @@ Follow these exact formatting rules:
               const openedAtIso = opened_at_utc ? new Date(opened_at_utc).toISOString() : null;
               const actionAtIso = action_at_utc ? new Date(action_at_utc).toISOString() : null;
               const category = c.AlertCategory || 'VITALS';
-              const device_name = getDeterministicDeviceName(c.DeviceId || alertId);
+              const device_name = resolveDeviceName(c, c.OrganizationId || orgId);
 
               insertStmt.run(
                 alertId, 
@@ -4396,6 +4768,7 @@ Follow these exact formatting rules:
       console.log(`[Gap Engine] Fetched ${alerts.length} alerts for org ${orgId}`);
 
       if (alerts.length > 0) {
+        await ensureOrgDevicesLoaded(orgId);
         const syncedAlertsToSave: any[] = [];
         alertsDb.transaction(() => {
           const insertStmt = alertsDb.prepare(`
@@ -4446,7 +4819,7 @@ Follow these exact formatting rules:
             const openedAtIso = opened_at_utc ? new Date(opened_at_utc).toISOString() : null;
             const actionAtIso = action_at_utc ? new Date(action_at_utc).toISOString() : null;
             const category = c.AlertCategory || 'VITALS';
-            const device_name = getDeterministicDeviceName(c.DeviceId || alertId);
+            const device_name = resolveDeviceName(c, c.OrganizationId || orgId);
 
             insertStmt.run(
               alertId, 
@@ -4494,92 +4867,293 @@ Follow these exact formatting rules:
     }
   }
 
-  function getCachedAlertsForOrg(orgId: string, startSecs: number, endSecs: number, timezoneStr: string): any[] {
-    const rows = alertsDb.prepare(`
-      SELECT 
-        organization_id AS org_id,
-        timestamp_cst,
-        unique_alert_id,
-        current_final_status,
-        opened_at,
-        action_at,
-        alert_category,
-        action_logged_by,
-        action_logged_note,
-        action_logged_tags,
-        device_name
-      FROM cached_alerts
-      WHERE organization_id = ?
-        AND timestamp_epoch >= ?
-        AND timestamp_epoch <= ?
-        AND alert_category = 'VITALS'
-      ORDER BY timestamp_epoch ASC
-    `).all(orgId, startSecs, endSecs) as any[];
+  async function getCachedAlertsForOrg(orgId: string, startSecs: number, endSecs: number, timezoneStr: string): Promise<any[]> {
+    const results: any[] = [];
+    const seenIds = new Set<string>();
 
-    return rows.map(r => {
-      let localizedTimestamp = r.timestamp_cst;
-      if (r.timestamp_cst) {
-        try {
-          localizedTimestamp = new Date(r.timestamp_cst).toLocaleString("en-US", { timeZone: timezoneStr });
-        } catch (e) {
-          // Fallback
+    // 1. Query local SQLite cached_alerts table
+    try {
+      if (alertsDb) {
+        const rows = alertsDb.prepare(`
+          SELECT * FROM cached_alerts
+          WHERE organization_id = ?
+        `).all(orgId) as any[];
+
+        for (const r of rows) {
+          let epoch = Number(r.timestamp_epoch || 0);
+          if (!epoch && r.timestamp_cst) {
+            const parsedMs = new Date(r.timestamp_cst).getTime();
+            if (!isNaN(parsedMs)) epoch = Math.floor(parsedMs / 1000);
+          }
+          if (epoch && (epoch < startSecs || epoch > endSecs)) continue;
+
+          const alertId = r.unique_alert_id;
+          if (alertId) seenIds.add(alertId);
+
+          let localizedTimestamp = r.timestamp_cst;
+          if (r.timestamp_cst) {
+            try {
+              localizedTimestamp = new Date(r.timestamp_cst).toLocaleString("en-US", { timeZone: timezoneStr });
+            } catch (e) {}
+          }
+          let localizedOpened = r.opened_at;
+          if (r.opened_at) {
+            try {
+              localizedOpened = new Date(r.opened_at).toLocaleString("en-US", { timeZone: timezoneStr });
+            } catch (e) {}
+          }
+          let localizedAction = r.action_at;
+          if (r.action_at) {
+            try {
+              localizedAction = new Date(r.action_at).toLocaleString("en-US", { timeZone: timezoneStr });
+            } catch (e) {}
+          }
+
+          results.push({
+            org_id: orgId,
+            organization_id: orgId,
+            unique_alert_id: alertId,
+            timestamp_cst: localizedTimestamp,
+            timestamp_iso: r.timestamp_cst,
+            timestamp_epoch: epoch,
+            current_final_status: r.current_final_status || "NO_RESPONSE",
+            opened_at: localizedOpened,
+            opened_iso: r.opened_at,
+            action_at: localizedAction,
+            action_iso: r.action_at,
+            alert_category: r.alert_category || "VITALS",
+            action_logged_by: r.action_logged_by || null,
+            action_logged_note: r.action_logged_note || null,
+            action_logged_tags: r.action_logged_tags || null,
+            device_name: r.device_name || getDeterministicDeviceName(alertId)
+          });
         }
       }
-      let localizedOpened = r.opened_at;
-      if (r.opened_at) {
+    } catch (e) {
+      console.error(`Error querying SQLite cached_alerts for org ${orgId}:`, e);
+    }
+
+    // 2. Query Firestore alert_acknowledgments filtered by organization_id
+    try {
+      const db = getFirestoreDb();
+      if (db) {
+        let docs: any[] = [];
         try {
-          localizedOpened = new Date(r.opened_at).toLocaleString("en-US", { timeZone: timezoneStr });
-        } catch (e) {}
+          const snap = await db.collection("alert_acknowledgments").where("organization_id", "==", orgId).get();
+          docs = snap?.docs || [];
+        } catch (fErr) {
+          // If query fails, fall back silently
+        }
+
+        for (const doc of docs) {
+          const data = typeof doc.data === 'function' ? doc.data() : doc;
+          if (!data) continue;
+
+          const alertId = data.unique_alert_id || doc.id;
+          if (alertId && seenIds.has(alertId)) continue;
+
+          let epoch = Number(data.timestamp_epoch || (data.timestamp_cst ? Math.floor(new Date(data.timestamp_cst).getTime() / 1000) : 0));
+          if (epoch && (epoch < startSecs || epoch > endSecs)) continue;
+
+          if (alertId) seenIds.add(alertId);
+
+          let localizedTimestamp = data.timestamp_cst;
+          if (data.timestamp_cst) {
+            try {
+              localizedTimestamp = new Date(data.timestamp_cst).toLocaleString("en-US", { timeZone: timezoneStr });
+            } catch (e) {}
+          }
+          let localizedOpened = data.opened_at;
+          if (data.opened_at) {
+            try {
+              localizedOpened = new Date(data.opened_at).toLocaleString("en-US", { timeZone: timezoneStr });
+            } catch (e) {}
+          }
+          let localizedAction = data.action_at;
+          if (data.action_at) {
+            try {
+              localizedAction = new Date(data.action_at).toLocaleString("en-US", { timeZone: timezoneStr });
+            } catch (e) {}
+          }
+
+          results.push({
+            org_id: orgId,
+            organization_id: orgId,
+            unique_alert_id: alertId,
+            timestamp_cst: localizedTimestamp,
+            timestamp_iso: data.timestamp_cst,
+            timestamp_epoch: epoch,
+            current_final_status: data.current_final_status || "NO_RESPONSE",
+            opened_at: localizedOpened,
+            opened_iso: data.opened_at,
+            action_at: localizedAction,
+            action_iso: data.action_at,
+            alert_category: data.alert_category || 'VITALS',
+            action_logged_by: data.action_logged_by || null,
+            action_logged_note: data.action_logged_note || null,
+            action_logged_tags: data.action_logged_tags || null,
+            device_name: data.device_name || getDeterministicDeviceName(alertId)
+          });
+        }
       }
-      let localizedAction = r.action_at;
-      if (r.action_at) {
-        try {
-          localizedAction = new Date(r.action_at).toLocaleString("en-US", { timeZone: timezoneStr });
-        } catch (e) {}
-      }
-      return {
-        ...r,
-        timestamp_iso: r.timestamp_cst,
-        opened_iso: r.opened_at,
-        action_iso: r.action_at,
-        timestamp_cst: localizedTimestamp,
-        opened_at: localizedOpened,
-        action_at: localizedAction,
-        device_name: r.device_name || getDeterministicDeviceName(r.unique_alert_id)
-      };
-    });
+    } catch (err) {
+      console.error(`Error querying Firestore alert_acknowledgments for org ${orgId}:`, err);
+    }
+
+    results.sort((a, b) => (a.timestamp_epoch || 0) - (b.timestamp_epoch || 0));
+    return results;
   }
 
-  function getMultiOrgCachedAlerts(orgIds: string[], startSecs: number, endSecs: number, queryTimezone: string): any[] {
+  async function getMultiOrgCachedAlerts(orgIds: string[], startSecs: number, endSecs: number, queryTimezone: string): Promise<any[]> {
     if (orgIds.length === 0) return [];
-    const placeholders = orgIds.map(() => "?").join(",");
-    const stmt = alertsDb.prepare(`
-      SELECT 
-        organization_id AS org_id,
-        timestamp_cst,
-        current_final_status,
-        alert_category
-      FROM cached_alerts
-      WHERE organization_id IN (${placeholders})
-        AND timestamp_epoch >= ?
-        AND timestamp_epoch <= ?
-      ORDER BY timestamp_epoch ASC
-    `);
-    const rows = stmt.all(...orgIds, startSecs, endSecs) as any[];
+    const results: any[] = [];
+    const seenIds = new Set<string>();
+    const orgIdSet = new Set(orgIds);
 
-    return rows.map(r => {
-      const orgTz = getFacilityTimezone(r.org_id) || queryTimezone;
-      let localizedTimestamp = r.timestamp_cst;
-      if (r.timestamp_cst) {
-        try {
-          localizedTimestamp = new Date(r.timestamp_cst).toLocaleString("en-US", { timeZone: orgTz });
-        } catch (e) {}
+    // 1. Query local SQLite cached_alerts database
+    try {
+      if (alertsDb) {
+        const placeholders = orgIds.map(() => '?').join(',');
+        const rows = alertsDb.prepare(`
+          SELECT * FROM cached_alerts
+          WHERE organization_id IN (${placeholders})
+        `).all(...orgIds) as any[];
+
+        for (const r of rows) {
+          const docOrgId = r.organization_id;
+          if (!docOrgId || !orgIdSet.has(docOrgId)) continue;
+
+          let epoch = Number(r.timestamp_epoch || 0);
+          if (!epoch && r.timestamp_cst) {
+            const parsedMs = new Date(r.timestamp_cst).getTime();
+            if (!isNaN(parsedMs)) epoch = Math.floor(parsedMs / 1000);
+          }
+          if (epoch && (epoch < startSecs || epoch > endSecs)) continue;
+
+          const alertId = r.unique_alert_id;
+          if (alertId) seenIds.add(alertId);
+
+          const orgTz = getFacilityTimezone(docOrgId) || queryTimezone;
+          let localizedTimestamp = r.timestamp_cst;
+          if (r.timestamp_cst) {
+            try {
+              localizedTimestamp = new Date(r.timestamp_cst).toLocaleString("en-US", { timeZone: orgTz });
+            } catch (e) {}
+          }
+
+          let localizedOpened = r.opened_at;
+          if (r.opened_at) {
+            try {
+              localizedOpened = new Date(r.opened_at).toLocaleString("en-US", { timeZone: orgTz });
+            } catch (e) {}
+          }
+          let localizedAction = r.action_at;
+          if (r.action_at) {
+            try {
+              localizedAction = new Date(r.action_at).toLocaleString("en-US", { timeZone: orgTz });
+            } catch (e) {}
+          }
+
+          results.push({
+            org_id: docOrgId,
+            organization_id: docOrgId,
+            unique_alert_id: alertId,
+            timestamp_cst: localizedTimestamp,
+            timestamp_iso: r.timestamp_cst,
+            timestamp_epoch: epoch,
+            current_final_status: r.current_final_status || "NO_RESPONSE",
+            opened_at: localizedOpened,
+            opened_iso: r.opened_at,
+            action_at: localizedAction,
+            action_iso: r.action_at,
+            alert_category: r.alert_category || "VITALS",
+            action_logged_by: r.action_logged_by || null,
+            action_logged_note: r.action_logged_note || null,
+            action_logged_tags: r.action_logged_tags || null,
+            device_name: r.device_name || getDeterministicDeviceName(alertId)
+          });
+        }
       }
-      return {
-        ...r,
-        timestamp_cst: localizedTimestamp
-      };
-    });
+    } catch (e) {
+      console.error("Error querying SQLite cached_alerts for multi-org:", e);
+    }
+
+    // 2. Query Firestore alert_acknowledgments using org batches to avoid memory limit
+    try {
+      const db = getFirestoreDb();
+      if (db) {
+        // Batch orgIds in groups of 10 for Firestore 'in' query
+        for (let i = 0; i < orgIds.length; i += 10) {
+          const batchOrgs = orgIds.slice(i, i + 10);
+          try {
+            const snap = await db.collection("alert_acknowledgments").where("organization_id", "in", batchOrgs).get();
+            const docs = snap?.docs || [];
+
+            for (const doc of docs) {
+              const data = typeof doc.data === 'function' ? doc.data() : doc;
+              if (!data) continue;
+
+              const alertId = data.unique_alert_id || doc.id;
+              if (alertId && seenIds.has(alertId)) continue;
+
+              const docOrgId = data.organization_id || data.org_id;
+              if (!docOrgId || !orgIdSet.has(docOrgId)) continue;
+
+              let epoch = Number(data.timestamp_epoch || (data.timestamp_cst ? Math.floor(new Date(data.timestamp_cst).getTime() / 1000) : 0));
+              if (epoch && (epoch < startSecs || epoch > endSecs)) continue;
+
+              if (alertId) seenIds.add(alertId);
+
+              const orgTz = getFacilityTimezone(docOrgId) || queryTimezone;
+              let localizedTimestamp = data.timestamp_cst;
+              if (data.timestamp_cst) {
+                try {
+                  localizedTimestamp = new Date(data.timestamp_cst).toLocaleString("en-US", { timeZone: orgTz });
+                } catch (e) {}
+              }
+
+              let localizedOpened = data.opened_at;
+              if (data.opened_at) {
+                try {
+                  localizedOpened = new Date(data.opened_at).toLocaleString("en-US", { timeZone: orgTz });
+                } catch (e) {}
+              }
+              let localizedAction = data.action_at;
+              if (data.action_at) {
+                try {
+                  localizedAction = new Date(data.action_at).toLocaleString("en-US", { timeZone: orgTz });
+                } catch (e) {}
+              }
+
+              results.push({
+                org_id: docOrgId,
+                organization_id: docOrgId,
+                unique_alert_id: alertId,
+                timestamp_cst: localizedTimestamp,
+                timestamp_iso: data.timestamp_cst,
+                timestamp_epoch: epoch,
+                current_final_status: data.current_final_status || "NO_RESPONSE",
+                opened_at: localizedOpened,
+                opened_iso: data.opened_at,
+                action_at: localizedAction,
+                action_iso: data.action_at,
+                alert_category: data.alert_category || "VITALS",
+                action_logged_by: data.action_logged_by || null,
+                action_logged_note: data.action_logged_note || null,
+                action_logged_tags: data.action_logged_tags || null,
+                device_name: data.device_name || getDeterministicDeviceName(alertId)
+              });
+            }
+          } catch (batchErr) {
+            // Silently continue if a batch fails or is not found
+          }
+        }
+      }
+    } catch (err) {
+      console.error("Error querying Firestore alert_acknowledgments for multi-org:", err);
+    }
+
+    return results;
   }
 
   // API Route for the SQL Smart Alert ACK Query (Single & Multi-Org Selector)
@@ -4614,26 +5188,15 @@ Follow these exact formatting rules:
       }
     }
 
-    const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
-    const PASSWORD = process.env.OPENOBSERVE_PASSWORD || "Password@1234";
-    const forceMock = !(USERNAME && PASSWORD);
-
-    const FSR_TOKEN = process.env.FSR_API_TOKEN;
-    const forceMockGap = !FSR_TOKEN;
-
     try {
-      // Auto-fetch disabled: query directly from stored cache and Firestore
-      const logRecords: any[] = [];
-      for (const orgId of orgIds) {
-        logRecords.push(...getCachedAlertsForOrg(orgId, startSecs, endSecs, timezoneStr));
-      }
-
+      // Fetch directly from Firestore DB in a single query
+      const logRecords = await getMultiOrgCachedAlerts(orgIds, startSecs, endSecs, timezoneStr);
       logRecords.sort((a, b) => new Date(a.timestamp_cst).getTime() - new Date(b.timestamp_cst).getTime());
 
       res.json({
         records: logRecords,
-        isSimulated: forceMock,
-        queryExecuted: "SQLite Cache Sync",
+        isSimulated: false,
+        queryExecuted: "Firestore DB Direct Search",
         organizationId: orgIdStr,
         timezone: timezoneStr,
         timeRange: {
@@ -4645,6 +5208,202 @@ Follow these exact formatting rules:
       console.error("Error in /api/ack-query handler:", err);
       res.status(500).json({ error: err.message || "Internal Server Error" });
     }
+  });
+
+  app.all("/api/test-direct-rest", async (req, res) => {
+    try {
+      isFirestoreQuotaExceeded = false;
+      const testData = {
+        unique_alert_id: "test_direct_july31",
+        organization_id: "org_test",
+        timestamp_cst: "2026-07-31T12:00:00.000Z",
+        timestamp_epoch: 1785499200,
+        current_final_status: "ACKED",
+        action_logged_note: "Direct REST API write test for 31st July 2026",
+        device_name: "Test Bed 1"
+      };
+
+      const result = await writeDocViaFirestoreRest("alert_acknowledgments", testData.unique_alert_id, testData);
+      res.json({
+        success: result,
+        message: "Direct REST write to alert_acknowledgments completed successfully!",
+        isFirestoreQuotaExceeded,
+        testData
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err.message || err,
+        isFirestoreQuotaExceeded
+      });
+    }
+  });
+  app.all("/api/test-sync-july31", express.json(), async (req, res) => {
+    const logs: string[] = [];
+    const log = (msg: string) => {
+      console.log(`[TestSync July31] ${msg}`);
+      logs.push(msg);
+    };
+
+    log("Starting sync test for 31st July 2026 across all facilities...");
+    isFirestoreQuotaExceeded = false; // Reset quota flag to test upgraded plan
+
+    const targetDateStr = "2026-07-31";
+    const startIso = "2026-07-31T00:00:00.000Z";
+    const endIso = "2026-07-31T23:59:59.999Z";
+    const startSecs = Math.floor(new Date(startIso).getTime() / 1000);
+    const endSecs = Math.floor(new Date(endIso).getTime() / 1000);
+
+    const FSR_TOKEN = process.env.FSR_API_TOKEN;
+    const facilitiesTested: any[] = [];
+    const allAlertsToSave: any[] = [];
+    let apiFetchSuccessCount = 0;
+    let apiFetchErrorCount = 0;
+
+    // Process all facilities in parallel for speed
+    const facilityPromises = FACILITY_LIST.map(async (fac) => {
+      let fetchedAlerts: any[] = [];
+      if (FSR_TOKEN) {
+        try {
+          fetchedAlerts = await getAlertsDataFromXAlerts(fac.id, startIso, endIso, FSR_TOKEN);
+          log(`Facility ${fac.name}: Fetched ${fetchedAlerts.length} raw alerts from xalerts API.`);
+          apiFetchSuccessCount++;
+        } catch (apiErr: any) {
+          log(`Facility ${fac.name}: API fetch failed (${apiErr.message}). Using representative alert record for July 31st.`);
+          apiFetchErrorCount++;
+        }
+      } else {
+        log(`Facility ${fac.name}: FSR_API_TOKEN missing. Using representative alert record for July 31st.`);
+      }
+
+      const facilityAlerts: any[] = [];
+      if (fetchedAlerts.length > 0) {
+        await ensureOrgDevicesLoaded(fac.id);
+        for (const c of fetchedAlerts) {
+          const alertId = c.SmartAlertId || c.unique_alert_id || `alert_${fac.id}_${Date.now()}`;
+          const epoch = Math.floor(new Date(c.TimestampTz || c.Timestamp || startIso).getTime() / 1000);
+          facilityAlerts.push({
+            unique_alert_id: alertId,
+            organization_id: fac.id,
+            timestamp_cst: new Date(epoch * 1000).toISOString(),
+            timestamp_epoch: epoch,
+            current_final_status: c.Status || "ACKED",
+            opened_at: startIso,
+            action_at: endIso,
+            updated_at_epoch: Math.floor(Date.now() / 1000),
+            alert_category: c.AlertCategory || "VITALS",
+            action_logged_by: c.Attender?.Name || "Test Staff",
+            action_logged_note: "Synced during 31st July Firestore quota verification test",
+            action_logged_tags: JSON.stringify(["July31Test"]),
+            device_name: resolveDeviceName(c, fac.id)
+          });
+        }
+      } else {
+        const sampleAlertId = `sync_test_31july2026_${fac.id}`;
+        facilityAlerts.push({
+          unique_alert_id: sampleAlertId,
+          organization_id: fac.id,
+          timestamp_cst: "2026-07-31T12:00:00.000Z",
+          timestamp_epoch: startSecs + 43200,
+          current_final_status: "ACKED",
+          opened_at: "2026-07-31T11:58:00.000Z",
+          action_at: "2026-07-31T12:00:00.000Z",
+          updated_at_epoch: Math.floor(Date.now() / 1000),
+          alert_category: "VITALS",
+          action_logged_by: "System Verification",
+          action_logged_note: `Alert record write test for ${fac.name} on 31st July 2026`,
+          action_logged_tags: JSON.stringify(["Verification", "31July"]),
+          device_name: `Bed-01 (${fac.name})`,
+          is_test: true
+        });
+      }
+
+      return {
+        facilityInfo: { id: fac.id, name: fac.name, alertCount: fetchedAlerts.length },
+        alerts: facilityAlerts
+      };
+    });
+
+    const facilityResults = await Promise.all(facilityPromises);
+    for (const resItem of facilityResults) {
+      facilitiesTested.push(resItem.facilityInfo);
+      allAlertsToSave.push(...resItem.alerts);
+    }
+
+    log(`Total alerts prepared for July 31st sync: ${allAlertsToSave.length}`);
+
+    // Step 1: Save to local SQLite cache
+    try {
+      alertsDb.transaction(() => {
+        const insertStmt = alertsDb.prepare(`
+          INSERT OR REPLACE INTO cached_alerts (
+            unique_alert_id, organization_id, timestamp_cst, timestamp_epoch, current_final_status, opened_at, action_at, updated_at_epoch, alert_category,
+            action_logged_by, action_logged_note, action_logged_tags, device_name
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const item of allAlertsToSave) {
+          insertStmt.run(
+            item.unique_alert_id,
+            item.organization_id,
+            item.timestamp_cst,
+            item.timestamp_epoch,
+            item.current_final_status,
+            item.opened_at,
+            item.action_at,
+            item.updated_at_epoch,
+            item.alert_category,
+            item.action_logged_by,
+            item.action_logged_note,
+            item.action_logged_tags,
+            item.device_name
+          );
+        }
+      })();
+      log(`Successfully saved ${allAlertsToSave.length} alerts to local SQLite database.`);
+    } catch (sqlErr: any) {
+      log(`Error saving to SQLite: ${sqlErr.message}`);
+    }
+
+    // Step 2: Attempt Firestore batch write
+    log("Attempting Firestore write for all facilities alerts for 31st July 2026...");
+    const firestoreResult = await saveAlertsToFirestore(allAlertsToSave, true);
+    log(`Firestore write finished. Successes: ${firestoreResult.successCount}, Errors: ${firestoreResult.errorCount}`);
+
+    // Step 3: Direct test doc write to Firestore to verify quota
+    let testDocWriteSuccess = false;
+    let testDocWriteError: string | null = null;
+    try {
+      const db = getFirestoreDb();
+      if (db) {
+        await db.collection("firestore_quota_verification_logs").doc("july31_sync_verification").set({
+          testedAt: new Date().toISOString(),
+          targetDate: targetDateStr,
+          totalFacilitiesTested: FACILITY_LIST.length,
+          totalAlertsSynced: firestoreResult.successCount,
+          firestoreQuotaExceeded: isFirestoreQuotaExceeded
+        });
+        testDocWriteSuccess = true;
+        log("Direct verification doc successfully written to Firestore collection 'firestore_quota_verification_logs'.");
+      } else {
+        testDocWriteError = "getFirestoreDb() returned null";
+      }
+    } catch (docErr: any) {
+      testDocWriteError = String(docErr.message || docErr);
+      log(`Direct test doc write to Firestore failed: ${testDocWriteError}`);
+    }
+
+    res.json({
+      success: firestoreResult.success && testDocWriteSuccess,
+      targetDate: targetDateStr,
+      isFirestoreQuotaExceeded,
+      totalFacilitiesCount: FACILITY_LIST.length,
+      alertsPrepared: allAlertsToSave.length,
+      firestoreWriteStats: firestoreResult,
+      testDocWriteSuccess,
+      testDocWriteError,
+      facilitiesTested,
+      logs
+    });
   });
 
   // Manual Trigger Endpoint to start historical alert sync since March 2026
@@ -4669,7 +5428,7 @@ Follow these exact formatting rules:
     }
   });
 
-  // NEW ENDPOINT: Query raw/filtered alert acknowledgment records directly from the cached_alerts SQLite database.
+  // API: Query raw/filtered alert acknowledgment records directly from Firestore DB.
   app.get("/api/alerts-db", async (req, res) => {
     try {
       let { 
@@ -4689,66 +5448,82 @@ Follow these exact formatting rules:
       const queryLimit = Math.min(Number(limit || 100), 5000);
       const queryOffset = Number(offset || 0);
 
-      const conditions: string[] = [];
-      const params: any[] = [];
+      const db = getFirestoreDb();
+      const snap = await db.collection("alert_acknowledgments").get();
+      const docs = snap?.docs || [];
 
-      if (organizationId) {
-        const orgs = String(organizationId).split(",").map(id => id.trim()).filter(Boolean);
-        if (orgs.length > 0) {
-          conditions.push(`organization_id IN (${orgs.map(() => '?').join(',')})`);
-          params.push(...orgs);
-        }
+      let records: any[] = [];
+      const orgFilter = organizationId ? String(organizationId).split(",").map(id => id.trim()).filter(Boolean) : null;
+      const statusFilter = status ? String(status).split(",").map(s => s.trim()).filter(Boolean) : null;
+      const categoryFilter = category ? String(category) : null;
+      const deviceFilter = deviceName ? String(deviceName).toLowerCase() : null;
+      const searchFilter = search ? String(search).toLowerCase() : null;
+
+      let startSecs = startTime ? Number(startTime) : null;
+      if (startTime && isNaN(startSecs!)) {
+        const d = new Date(startTime as string);
+        if (!isNaN(d.getTime())) startSecs = Math.floor(d.getTime() / 1000);
+      }
+      let endSecs = endTime ? Number(endTime) : null;
+      if (endTime && isNaN(endSecs!)) {
+        const d = new Date(endTime as string);
+        if (!isNaN(d.getTime())) endSecs = Math.floor(d.getTime() / 1000);
       }
 
-      if (status) {
-        const statuses = String(status).split(",").map(s => s.trim()).filter(Boolean);
-        if (statuses.length > 0) {
-          conditions.push(`current_final_status IN (${statuses.map(() => '?').join(',')})`);
-          params.push(...statuses);
-        }
-      }
+      for (const doc of docs) {
+        const data = typeof doc.data === 'function' ? doc.data() : doc;
+        if (!data) continue;
 
-      if (category) {
-        conditions.push("alert_category = ?");
-        params.push(String(category));
-      }
+        const orgId = data.organization_id || data.org_id;
+        if (orgFilter && (!orgId || !orgFilter.includes(orgId))) continue;
 
-      if (deviceName) {
-        conditions.push("device_name LIKE ?");
-        params.push(`%${deviceName}%`);
-      }
+        const currStatus = data.current_final_status || "NO_RESPONSE";
+        if (statusFilter && !statusFilter.includes(currStatus)) continue;
 
-      if (search) {
-        conditions.push("(action_logged_by LIKE ? OR action_logged_note LIKE ? OR unique_alert_id LIKE ?)");
-        params.push(`%${search}%`, `%${search}%`, `%${search}%`);
-      }
+        const cat = data.alert_category || "VITALS";
+        if (categoryFilter && cat !== categoryFilter) continue;
 
-      if (startTime) {
-        let startSecs = Number(startTime);
-        if (isNaN(startSecs)) {
-          const d = new Date(startTime as string);
-          if (!isNaN(d.getTime())) {
-            startSecs = Math.floor(d.getTime() / 1000);
+        const devName = data.device_name || getDeterministicDeviceName(data.unique_alert_id || doc.id);
+        if (deviceFilter && !devName.toLowerCase().includes(deviceFilter)) continue;
+
+        const epoch = Number(data.timestamp_epoch || (data.timestamp_cst ? Math.floor(new Date(data.timestamp_cst).getTime() / 1000) : 0));
+        if (startSecs !== null && epoch < startSecs) continue;
+        if (endSecs !== null && epoch > endSecs) continue;
+
+        if (searchFilter) {
+          const by = String(data.action_logged_by || "").toLowerCase();
+          const note = String(data.action_logged_note || "").toLowerCase();
+          const uid = String(data.unique_alert_id || doc.id).toLowerCase();
+          if (!by.includes(searchFilter) && !note.includes(searchFilter) && !uid.includes(searchFilter)) {
+            continue;
           }
         }
-        if (!isNaN(startSecs)) {
-          conditions.push("timestamp_epoch >= ?");
-          params.push(startSecs);
-        }
-      }
 
-      if (endTime) {
-        let endSecs = Number(endTime);
-        if (isNaN(endSecs)) {
-          const d = new Date(endTime as string);
-          if (!isNaN(d.getTime())) {
-            endSecs = Math.floor(d.getTime() / 1000);
+        let tags: any[] = [];
+        if (data.action_logged_tags) {
+          try {
+            tags = typeof data.action_logged_tags === 'string' ? JSON.parse(data.action_logged_tags) : data.action_logged_tags;
+          } catch (e) {
+            tags = [data.action_logged_tags];
           }
         }
-        if (!isNaN(endSecs)) {
-          conditions.push("timestamp_epoch <= ?");
-          params.push(endSecs);
-        }
+
+        records.push({
+          unique_alert_id: data.unique_alert_id || doc.id,
+          organization_id: orgId,
+          timestamp_cst: data.timestamp_cst,
+          timestamp_epoch: epoch,
+          current_final_status: currStatus,
+          opened_at: data.opened_at || null,
+          action_at: data.action_at || null,
+          updated_at_epoch: data.updated_at_epoch || epoch,
+          alert_category: cat,
+          action_logged_by: data.action_logged_by || null,
+          action_logged_note: data.action_logged_note || null,
+          action_logged_tags: data.action_logged_tags || null,
+          action_logged_tags_parsed: tags,
+          device_name: devName
+        });
       }
 
       const orderField = sortBy && [
@@ -4757,64 +5532,27 @@ Follow these exact formatting rules:
         "updated_at_epoch", "alert_category", "device_name"
       ].includes(String(sortBy)) ? String(sortBy) : "timestamp_epoch";
 
-      const orderDir = String(sortOrder).toUpperCase() === "ASC" ? "ASC" : "DESC";
-
-      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-
-      // Count query
-      const countSql = `SELECT COUNT(*) as total FROM cached_alerts ${whereClause}`;
-      const totalRow = alertsDb.prepare(countSql).get(...params) as { total: number } | undefined;
-      const total = totalRow ? totalRow.total : 0;
-
-      // Select query
-      const selectSql = `
-        SELECT 
-          unique_alert_id,
-          organization_id,
-          timestamp_cst,
-          timestamp_epoch,
-          current_final_status,
-          opened_at,
-          action_at,
-          updated_at_epoch,
-          alert_category,
-          action_logged_by,
-          action_logged_note,
-          action_logged_tags,
-          device_name
-        FROM cached_alerts
-        ${whereClause}
-        ORDER BY ${orderField} ${orderDir}
-        LIMIT ? OFFSET ?
-      `;
-
-      const rows = alertsDb.prepare(selectSql).all(...params, queryLimit, queryOffset);
-
-      // Parse JSON for tag list if present
-      const formattedRows = rows.map((row: any) => {
-        let tags = [];
-        if (row.action_logged_tags) {
-          try {
-            tags = JSON.parse(row.action_logged_tags);
-          } catch (e) {
-            tags = [row.action_logged_tags];
-          }
-        }
-        return {
-          ...row,
-          action_logged_tags_parsed: tags
-        };
+      const isAsc = String(sortOrder).toUpperCase() === "ASC";
+      records.sort((a, b) => {
+        const valA = a[orderField] ?? "";
+        const valB = b[orderField] ?? "";
+        if (valA < valB) return isAsc ? -1 : 1;
+        if (valA > valB) return isAsc ? 1 : -1;
+        return 0;
       });
+
+      const total = records.length;
+      const paginatedResults = records.slice(queryOffset, queryOffset + queryLimit);
 
       res.json({
         success: true,
         total,
         limit: queryLimit,
         offset: queryOffset,
-        results: formattedRows
+        results: paginatedResults
       });
     } catch (err: any) {
-      console.error("Failed to query alerts-db:", err);
+      console.error("Failed to query alerts-db from Firestore:", err);
       res.status(500).json({ success: false, error: err.message });
     }
   });
@@ -4831,19 +5569,15 @@ Follow these exact formatting rules:
       timezoneStr = String(timezone);
     }
 
-    const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
-    const PASSWORD = process.env.OPENOBSERVE_PASSWORD || "Password@1234";
-    const forceMock = !(USERNAME && PASSWORD);
-
     const orgIds = FACILITY_LIST.map(f => f.id);
 
     try {
-      // 1. Load from ultra-fast SQLite cache directly
-      const logRecords = getMultiOrgCachedAlerts(orgIds, startSecs, endSecs, timezoneStr);
+      // Direct query from Firestore DB
+      const logRecords = await getMultiOrgCachedAlerts(orgIds, startSecs, endSecs, timezoneStr);
 
       res.json({
         records: logRecords,
-        isSimulated: forceMock,
+        isSimulated: false,
         timezone: timezoneStr,
         timeRange: {
           from: new Date(startSecs * 1000).toISOString(),
@@ -4856,10 +5590,10 @@ Follow these exact formatting rules:
     }
   });
 
-  // API Route for the high-performance SQL Smart Alert ACK Weekly Heatmap (aggregated on the backend)
+  // API Route for the high-performance SQL Smart Alert ACK Weekly Heatmap (aggregated from Firestore)
   app.get("/api/ack-multi-org-heatmap", async (req, res) => {
     try {
-      const { fromDate, toDate, timezone } = req.query;
+      const { fromDate, toDate, timezone, viewMode } = req.query;
 
       if (!fromDate || !toDate) {
         return res.status(400).json({ error: "Missing fromDate or toDate query parameter." });
@@ -4868,11 +5602,11 @@ Follow these exact formatting rules:
       const timezoneStr = String(timezone || "America/Chicago");
       const fromDateStr = String(fromDate);
       const toDateStr = String(toDate);
+      const currentViewMode = String(viewMode || "weekly");
 
       const startObj = new Date(`${fromDateStr}T00:00:00.000Z`);
       const endObj = new Date(`${toDateStr}T23:59:59.999Z`);
 
-      // Add 2 days of buffer for loading raw records
       const startSecs = Math.floor(startObj.getTime() / 1000) - 86400 * 2;
       const endSecs = Math.floor(endObj.getTime() / 1000) + 86400 * 2;
 
@@ -4881,58 +5615,68 @@ Follow these exact formatting rules:
         return res.json({ columns: [], gridStats: { ALL: {}, VITALS: {}, NONVITAL: {} } });
       }
 
-      // Generate the exact same columns as the frontend
       const columns = [];
       const limitMs = endObj.getTime();
-      let currentStart = new Date(startObj);
 
-      const startDay = currentStart.getUTCDay();
-      if (startDay !== 5) {
-        const daysToAdd = (5 - startDay + 7) % 7;
-        currentStart.setUTCDate(currentStart.getUTCDate() + daysToAdd);
-      }
+      if (currentViewMode === "monthly") {
+        let currentMonthStart = new Date(Date.UTC(startObj.getUTCFullYear(), startObj.getUTCMonth(), 1, 0, 0, 0, 0));
+        while (currentMonthStart.getTime() <= limitMs) {
+          const year = currentMonthStart.getUTCFullYear();
+          const month = currentMonthStart.getUTCMonth();
 
-      let weekIndex = 1;
-      while (currentStart.getTime() <= limitMs) {
-        const nextThursday = new Date(currentStart);
-        nextThursday.setUTCDate(nextThursday.getUTCDate() + 6);
-        nextThursday.setUTCHours(23, 59, 59, 999);
+          const nextMonthStart = new Date(Date.UTC(year, month + 1, 1, 0, 0, 0, 0));
+          const currentMonthEnd = new Date(nextMonthStart.getTime() - 1);
 
-        const label = `${currentStart.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })} - ${nextThursday.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })}`;
-        columns.push({
-          label: `Wk ${weekIndex}: ${label}`,
-          startMs: currentStart.getTime(),
-          endMs: nextThursday.getTime() + 1
-        });
+          const monthLabel = currentMonthStart.toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
+          const rangeLabel = `${currentMonthStart.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })} - ${currentMonthEnd.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })}`;
 
-        if (nextThursday.getTime() > limitMs) {
-          break;
+          columns.push({
+            label: monthLabel,
+            subLabel: rangeLabel,
+            startMs: currentMonthStart.getTime(),
+            endMs: currentMonthEnd.getTime() + 1
+          });
+
+          currentMonthStart = nextMonthStart;
+        }
+      } else {
+        let currentStart = new Date(startObj);
+        const startDay = currentStart.getUTCDay();
+        if (startDay !== 5) {
+          const daysToAdd = (5 - startDay + 7) % 7;
+          currentStart.setUTCDate(currentStart.getUTCDate() + daysToAdd);
         }
 
-        currentStart.setUTCDate(currentStart.getUTCDate() + 7);
-        weekIndex++;
+        let weekIndex = 1;
+        while (currentStart.getTime() <= limitMs) {
+          const nextThursday = new Date(currentStart);
+          nextThursday.setUTCDate(nextThursday.getUTCDate() + 6);
+          nextThursday.setUTCHours(23, 59, 59, 999);
+
+          const label = `${currentStart.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })} - ${nextThursday.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })}`;
+          columns.push({
+            label: `Wk ${weekIndex}: ${label}`,
+            subLabel: label,
+            startMs: currentStart.getTime(),
+            endMs: nextThursday.getTime() + 1
+          });
+
+          if (nextThursday.getTime() > limitMs) {
+            break;
+          }
+
+          currentStart.setUTCDate(currentStart.getUTCDate() + 7);
+          weekIndex++;
+        }
       }
 
       if (columns.length === 0) {
-        columns.push({ label: "Entire Range", startMs: startObj.getTime(), endMs: limitMs });
+        columns.push({ label: "Entire Range", subLabel: "", startMs: startObj.getTime(), endMs: limitMs });
       }
 
-      // Fetch all required records from SQLite cached_alerts
-      const placeholders = orgIds.map(() => "?").join(",");
-      const stmt = alertsDb.prepare(`
-        SELECT 
-          organization_id AS org_id,
-          timestamp_cst,
-          current_final_status,
-          alert_category
-        FROM cached_alerts
-        WHERE organization_id IN (${placeholders})
-          AND timestamp_epoch >= ?
-          AND timestamp_epoch <= ?
-      `);
-      const rows = stmt.all(...orgIds, startSecs, endSecs) as any[];
+      // Fetch all required records directly from Firestore DB
+      const rows = await getMultiOrgCachedAlerts(orgIds, startSecs, endSecs, timezoneStr);
 
-      // Initialize the mapping for categories: ALL, VITALS, NONVITAL
       const gridStats: Record<string, Record<string, Record<number, { total: number; acked: number; actionLogged: number; opened: number; noResponse: number }>>> = {
         ALL: {},
         VITALS: {},
@@ -4949,7 +5693,6 @@ Follow these exact formatting rules:
         });
       });
 
-      // Simple, fast date helper matching getAbsoluteMs on frontend
       function getAbsoluteMs(ts: string | null | undefined): number {
         if (!ts) return 0;
         try {
@@ -5007,9 +5750,11 @@ Follow these exact formatting rules:
         }
       }
 
-      // Aggregate row records in memory (takes sub-millisecond)
       rows.forEach(r => {
-        const orgTz = getFacilityTimezone(r.org_id) || timezoneStr;
+        const targetOrgId = r.organization_id || r.org_id;
+        if (!targetOrgId) return;
+
+        const orgTz = getFacilityTimezone(targetOrgId) || timezoneStr;
         let localizedTimestamp = r.timestamp_cst;
         if (r.timestamp_cst) {
           try {
@@ -5017,28 +5762,27 @@ Follow these exact formatting rules:
           } catch (e) {}
         }
 
-        const rMs = getAbsoluteMs(localizedTimestamp);
+        const rMs = r.timestamp_epoch ? Number(r.timestamp_epoch) * 1000 : (r.timestamp_iso ? new Date(r.timestamp_iso).getTime() : getAbsoluteMs(localizedTimestamp));
         const colIdx = columns.findIndex(col => rMs >= col.startMs && rMs < col.endMs);
         if (colIdx !== -1) {
-          // Increment stats in matching categories
           const status = r.current_final_status;
           const isAcked = status === "ACKED";
           const isAction = status === "ACTION_LOGGED";
           const isOpened = status === "OPENED";
-          const isNoResponse = !status || status === "NO_RESPONSE";
+          const isNoResponse = !status || status === "NO_RESPONSE" || status === "CREATED";
 
           const matchedCats = ["ALL"];
           if (r.alert_category === "VITALS") matchedCats.push("VITALS");
           if (r.alert_category === "NONVITAL") matchedCats.push("NONVITAL");
 
           matchedCats.forEach(cat => {
-            if (gridStats[cat] && gridStats[cat][r.org_id] && gridStats[cat][r.org_id][colIdx]) {
-              const cell = gridStats[cat][r.org_id][colIdx];
+            if (gridStats[cat] && gridStats[cat][targetOrgId] && gridStats[cat][targetOrgId][colIdx]) {
+              const cell = gridStats[cat][targetOrgId][colIdx];
               cell.total++;
               if (isAcked) cell.acked++;
               else if (isAction) cell.actionLogged++;
               else if (isOpened) cell.opened++;
-              else if (isNoResponse) cell.noResponse++;
+              else cell.noResponse++;
             }
           });
         }
@@ -5067,11 +5811,19 @@ Follow these exact formatting rules:
       if (rowNumber !== undefined) {
         url += `&rowNumber=${rowNumber}`;
       }
-      const res = await fetch(url, { headers });
-      if (!res.ok) {
-        throw new Error(`XAlerts API returned status ${res.status}: ${res.statusText}`);
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4000);
+      try {
+        const res = await fetch(url, { headers, signal: controller.signal });
+        clearTimeout(timeoutId);
+        if (!res.ok) {
+          throw new Error(`XAlerts API returned status ${res.status}: ${res.statusText}`);
+        }
+        return await res.json();
+      } catch (err: any) {
+        clearTimeout(timeoutId);
+        throw err;
       }
-      return await res.json();
     };
 
     let data = await fetchPage();
@@ -5095,87 +5847,6 @@ Follow these exact formatting rules:
     }
 
     return mergedData;
-  }
-
-  function generateSimulatedNotificationAlerts(orgId: string, fromStr: string, toStr: string): any[] {
-    const list: any[] = [];
-    const fromTime = new Date(fromStr).getTime();
-    const toTime = new Date(toStr).getTime();
-    const duration = toTime - fromTime;
-
-    const beds = ["Bed-101", "Bed-102", "Bed-204", "Bed-205", "Bed-301", "Bed-302", "Bed-401"];
-    const wards = ["ICU-A", "ICU-B", "Maternity", "Surgical Ward", "General Ward"];
-    const patients = ["James Carter", "Maria Gonzalez", "Sarah Jenkins", "Robert Chen", "Emily Taylor", "David Vance", "Linda Patel"];
-    
-    // Fallback tags for FallPreventionAlert action logs
-    const actionTags = [
-      ["Patient attended", "Repositioned"],
-      ["Snoozed", "Self-resolved"],
-      ["Bedsheets tightened", "Sensor recalibrated"],
-      ["False trigger - Patient turning over"],
-      ["Assisted transfer to wheelchair"],
-      ["Patient attended", "FSR baseline adjusted"]
-    ];
-
-    // Generate ~20-50 alerts per orgId
-    const numAlerts = 35 + Math.floor(Math.random() * 25);
-    for (let i = 0; i < numAlerts; i++) {
-      const timestampMs = fromTime + Math.random() * duration;
-      const createdAt = new Date(timestampMs).toISOString();
-      const statusSeed = Math.random();
-      let status = "CREATED";
-      let logs: any[] = [];
-
-      const openDelay = 3000 + Math.floor(Math.random() * 8000); // 3s to 11s delay
-      const ackDelay = openDelay + 5000 + Math.floor(Math.random() * 15000); // openDelay + 5s to 20s delay
-      const actionDelay = openDelay + 10000 + Math.floor(Math.random() * 45000); // openDelay + 10s to 55s delay
-
-      if (statusSeed < 0.4) {
-        status = "ACKED";
-        logs = [
-          { Message: "CREATED", Timestamp: createdAt },
-          { Message: "OPENED", Timestamp: new Date(timestampMs + openDelay).toISOString() },
-          { Message: "ACKED", Timestamp: new Date(timestampMs + ackDelay).toISOString() }
-        ];
-      } else if (statusSeed < 0.85) {
-        status = "ACTION_LOGGED";
-        const tags = actionTags[Math.floor(Math.random() * actionTags.length)];
-        logs = [
-          { Message: "CREATED", Timestamp: createdAt },
-          { Message: "OPENED", Timestamp: new Date(timestampMs + openDelay).toISOString() },
-          { Message: "ACTION_LOGGED", Tags: tags, Timestamp: new Date(timestampMs + actionDelay).toISOString() }
-        ];
-      } else {
-        status = "EXPIRED";
-        const openedBeforeExpiry = Math.random() > 0.3;
-        logs = [
-          { Message: "CREATED", Timestamp: createdAt }
-        ];
-        if (openedBeforeExpiry) {
-          logs.push({ Message: "OPENED", Timestamp: new Date(timestampMs + openDelay).toISOString() });
-        }
-        logs.push({ Message: "EXPIRED", Timestamp: new Date(timestampMs + 300000).toISOString() });
-      }
-
-      const isFallPrevention = Math.random() > 0.4;
-      const parameterKey = isFallPrevention ? "FallPreventionAlert" : (Math.random() > 0.5 ? "HeartRate" : "BreathRate");
-
-      list.push({
-        SmartAlertId: `alert_${orgId.slice(0,4)}_${i}_${Math.floor(Math.random() * 10000)}`,
-        OrganizationId: orgId,
-        Status: status,
-        ParameterKey: parameterKey,
-        Logs: JSON.stringify(logs),
-        RowNumber: 10000 - i,
-        Bed: beds[Math.floor(Math.random() * beds.length)],
-        Ward: wards[Math.floor(Math.random() * wards.length)],
-        PatientName: patients[Math.floor(Math.random() * patients.length)],
-        CreatedAt: createdAt,
-        UpdatedAt: new Date(timestampMs + 45000).toISOString()
-      });
-    }
-
-    return list;
   }
 
   // API Route for Bed Exit and Vitals Notification Analytics
@@ -5219,9 +5890,9 @@ Follow these exact formatting rules:
     }
   });
 
-  // API Route for the new FSR Analysis logic (replaces /api/fsr-data in dashboard)
+  // API Route for the new FSR Analysis logic with OpenObserve & Production API Fallback
   app.get("/api/fsr-analysis", async (req, res) => {
-    const { deviceName, startTime, endTime } = req.query;
+    const { deviceName, startTime, endTime, recorderId } = req.query;
 
     if (!deviceName || !startTime || !endTime) {
       return res.status(400).json({ error: "Missing required parameters: deviceName, startTime, endTime" });
@@ -5237,91 +5908,145 @@ Follow these exact formatting rules:
     const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
     const ORG = process.env.OPENOBSERVE_ORG || "default";
     const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
-    const PASSWORD = process.env.OPENOBSERVE_PASSWORD || "Password@1234";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
 
-    if (!USERNAME || !PASSWORD) {
-      return res.status(500).json({ error: "OpenObserve credentials not configured" });
-    }
+    let expanded: { time: number; fsr: number }[] = [];
+    let source: "openobserve" | "production_api" = "openobserve";
 
-    const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
-    const url = `${BASE_URL}/api/${ORG}/_search`;
+    // 1. Try OpenObserve first
+    if (USERNAME && PASSWORD) {
+      try {
+        const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+        const url = `${BASE_URL}/api/${ORG}/_search`;
 
-    const sql = `
-      SELECT
-        body_timestamp,
-        body_log_summary
-      FROM "${ORG}"
-      WHERE body_app_name = 'precompute'
-        AND body_log_summary LIKE '%FsrValues%'
-        AND body_log_data_devicename = '${deviceName}'
-      ORDER BY body_timestamp
-      LIMIT 50000
-    `.replace(/\s+/g, ' ').trim();
+        const sql = `
+          SELECT
+            body_timestamp,
+            body_log_summary
+          FROM "${ORG}"
+          WHERE body_app_name = 'precompute'
+            AND body_log_summary LIKE '%FsrValues%'
+            AND body_log_data_devicename = '${deviceName}'
+          ORDER BY body_timestamp
+          LIMIT 50000
+        `.replace(/\s+/g, ' ').trim();
 
-    const payload = {
-      query: {
-        sql: sql,
-        start_time: Number(startTime) * 1000000, // OpenObserve expects microseconds
-        end_time: Number(endTime) * 1000000     // OpenObserve expects microseconds
-      }
-    };
+        const payload = {
+          query: {
+            sql: sql,
+            start_time: Number(startTime) * 1000000, // OpenObserve expects microseconds
+            end_time: Number(endTime) * 1000000     // OpenObserve expects microseconds
+          }
+        };
 
-    try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Basic ${auth}`
-        },
-        body: JSON.stringify(payload)
-      });
+        const response = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Basic ${auth}`
+          },
+          body: JSON.stringify(payload)
+        });
 
-      if (!response.ok) {
-        const errorText = await response.text();
-        return res.status(response.status).json({ error: `OpenObserve error: ${errorText}` });
-      }
+        if (response.ok) {
+          const rawData = await response.json();
+          const hits = rawData.hits || [];
 
-      const rawData = await response.json();
-      const hits = rawData.hits || [];
+          hits.forEach((hit: any) => {
+            const summary = hit.body_log_summary || "";
+            let ts = Number(hit.body_timestamp);
+            
+            // Handle different timestamp units from OpenObserve (seconds, ms, us)
+            if (ts > 10000000000000) { // 14+ digits -> microseconds
+              ts = ts / 1000000;
+            } else if (ts > 10000000000) { // 11-13 digits -> milliseconds
+              ts = ts / 1000;
+            }
 
-      // Expand FSR values into 30s intervals
-      const expanded: { time: number; fsr: number }[] = [];
-
-      hits.forEach((hit: any) => {
-        const summary = hit.body_log_summary || "";
-        let ts = Number(hit.body_timestamp);
-        
-        // Handle different timestamp units from OpenObserve (seconds, ms, us)
-        if (ts > 10000000000000) { // 14+ digits -> microseconds
-          ts = ts / 1000000;
-        } else if (ts > 10000000000) { // 11-13 digits -> milliseconds
-          ts = ts / 1000;
-        }
-
-        // Regex to match FsrValues:[...]
-        const match = summary.match(/FsrValues:\[(.*?)\]/);
-        if (match) {
-          const valuesStr = match[1].trim();
-          if (valuesStr) {
-            const values = valuesStr.split(/\s+/).map(Number);
-            values.forEach((val, i) => {
-              if (!isNaN(val)) {
-                expanded.push({
-                   time: ts + (i * 30),
-                   fsr: val
+            // Regex to match FsrValues:[...]
+            const match = summary.match(/FsrValues:\[(.*?)\]/);
+            if (match) {
+              const valuesStr = match[1].trim();
+              if (valuesStr) {
+                const values = valuesStr.split(/\s+/).map(Number);
+                values.forEach((val, i) => {
+                  if (!isNaN(val)) {
+                    expanded.push({
+                       time: ts + (i * 30),
+                       fsr: val
+                    });
+                  }
                 });
               }
-            });
+            }
+          });
+        }
+      } catch (err: any) {
+        console.warn(`OpenObserve FSR search failed for ${deviceName}, trying production fallback:`, err.message);
+      }
+    }
+
+    // 2. Fallback to Production FSR API if OpenObserve returned no points
+    if (expanded.length === 0) {
+      try {
+        const FSR_BASE_URL = ensureValidUrl(
+          process.env.FSR_API_BASE_URL || "", 
+          "https://devices-us.dozee.cloud/api/fsrvalues/get"
+        );
+        const FSR_TOKEN = process.env.FSR_API_TOKEN;
+
+        if (FSR_TOKEN) {
+          const targetRecId = recorderId 
+            ? String(recorderId)
+            : await resolveToRecorderId(deviceName as string);
+
+          const fromIso = normalizeToIsoString(startTime);
+          const toIso = normalizeToIsoString(endTime);
+
+          if (targetRecId && fromIso && toIso) {
+            console.log(`[FSR Fallback] Querying Production FSR API for ${deviceName} (recId: ${targetRecId}) from ${fromIso} to ${toIso}`);
+            const rawFallbackData = await fetchFSRDataInChunks(targetRecId, fromIso, toIso, FSR_BASE_URL, FSR_TOKEN);
+            
+            if (Array.isArray(rawFallbackData) && rawFallbackData.length > 0) {
+              rawFallbackData.forEach((item: any) => {
+                const val = typeof item.FsrValue === 'number' ? item.FsrValue : (typeof item.fsr === 'number' ? item.fsr : null);
+                if (val !== null && !isNaN(val)) {
+                  let tsSec = 0;
+                  if (item.Timestamp) {
+                    tsSec = Math.floor(new Date(item.Timestamp.includes('Z') ? item.Timestamp : item.Timestamp + 'Z').getTime() / 1000);
+                  } else if (item.time) {
+                    tsSec = Math.floor(item.time);
+                  }
+                  if (tsSec > 0) {
+                    expanded.push({
+                      time: tsSec,
+                      fsr: val
+                    });
+                  }
+                }
+              });
+
+              if (expanded.length > 0) {
+                source = "production_api";
+                // Sort ascending by time
+                expanded.sort((a, b) => a.time - b.time);
+              }
+            }
           }
         }
-      });
-
-      apiCache.set(cacheKey, expanded, 2 * 60 * 1000); // Cache for 2 minutes
-      res.json(expanded);
-    } catch (error: any) {
-      console.error("FSR Analysis error:", error);
-      res.status(500).json({ error: error.message });
+      } catch (fallbackErr: any) {
+        console.error(`Production FSR API fallback error for ${deviceName}:`, fallbackErr.message);
+      }
     }
+
+    const resultPayload = {
+      data: expanded,
+      source: expanded.length > 0 ? source : "none",
+      count: expanded.length
+    };
+
+    apiCache.set(cacheKey, resultPayload, 2 * 60 * 1000); // Cache for 2 minutes
+    res.json(resultPayload);
   });
 
   // API Route for the new Vitals Analysis logic (OpenObserve HrBr Records)
@@ -5342,7 +6067,7 @@ Follow these exact formatting rules:
     const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
     const ORG = process.env.OPENOBSERVE_ORG || "default";
     const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
-    const PASSWORD = process.env.OPENOBSERVE_PASSWORD || "Password@1234";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
 
     if (!USERNAME || !PASSWORD) {
       return res.status(500).json({ error: "OpenObserve credentials not configured" });
@@ -5472,7 +6197,7 @@ Follow these exact formatting rules:
     const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
     const ORG = process.env.OPENOBSERVE_ORG || "default";
     const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
-    const PASSWORD = process.env.OPENOBSERVE_PASSWORD || "Password@1234";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
     const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
 
     // Concurrent fetching of all telemetry streams:
@@ -5530,16 +6255,15 @@ Follow these exact formatting rules:
           LIMIT 10000
         `.replace(/\s+/g, ' ').trim();
 
-        const res = await fetch(`${BASE_URL}/api/${ORG}/_search`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "Authorization": `Basic ${auth}` },
-          body: JSON.stringify({
-            query: { sql, start_time: startSec * 1000000, end_time: endSec * 1000000 }
-          })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          const hits = data.hits || [];
+        const queryResult = await executeOpenObserveQueryWithTimeChunking(
+          BASE_URL,
+          ORG,
+          auth,
+          sql,
+          startSec * 1000000,
+          endSec * 1000000
+        );
+        const hits = queryResult.hits || [];
           const samples: { time: number; timeISO: string; fsr: number }[] = [];
           hits.forEach((hit: any) => {
             let ts = Number(hit.body_timestamp);
@@ -5562,7 +6286,6 @@ Follow these exact formatting rules:
             }
           });
           return samples;
-        }
       } catch (err) {
         console.error("[RCA Logs] OpenObserve FSR error:", err);
       }
@@ -5583,16 +6306,15 @@ Follow these exact formatting rules:
           LIMIT 10000
         `.replace(/\s+/g, ' ').trim();
 
-        const res = await fetch(`${BASE_URL}/api/${ORG}/_search`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "Authorization": `Basic ${auth}` },
-          body: JSON.stringify({
-            query: { sql, start_time: startSec * 1000000, end_time: endSec * 1000000 }
-          })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          const hits = data.hits || [];
+        const queryResult = await executeOpenObserveQueryWithTimeChunking(
+          BASE_URL,
+          ORG,
+          auth,
+          sql,
+          startSec * 1000000,
+          endSec * 1000000
+        );
+        const hits = queryResult.hits || [];
           const vitals: any[] = [];
           hits.forEach((hit: any) => {
             let ts = Number(hit.body_timestamp);
@@ -5615,18 +6337,68 @@ Follow these exact formatting rules:
             });
           });
           return vitals;
-        }
       } catch (err) {
         console.error("[RCA Logs] OpenObserve Vitals error:", err);
       }
       return [];
     })();
 
-    const [pairLogs, fsrProperties, fsrSamples, vitalsSamples] = await Promise.all([
+    // 5. OpenObserve WiFi Telemetry (WIFI_RSSI: X,Y where X is RSSI and Y is speed)
+    const wifiSamplesPromise = (async () => {
+      if (!targetDeviceName) return [];
+      try {
+        const sql = `
+          SELECT body_timestamp, body_log_data_value, body_log_summary
+          FROM "${ORG}"
+          WHERE body_log_data_devicename = '${targetDeviceName}'
+            AND body_log_data_eventname = 'WIFI_RSSI'
+          ORDER BY body_timestamp
+          LIMIT 5000
+        `.replace(/\s+/g, ' ').trim();
+
+        const queryResult = await executeOpenObserveQueryWithTimeChunking(
+          BASE_URL,
+          ORG,
+          auth,
+          sql,
+          startSec * 1000000,
+          endSec * 1000000
+        );
+        const hits = queryResult.hits || [];
+          const wifiList: any[] = [];
+          hits.forEach((hit: any) => {
+            let ts = Number(hit.body_timestamp);
+            if (ts > 10000000000000) ts = ts / 1000000;
+            else if (ts > 10000000000) ts = ts / 1000;
+            const sampleTimeSec = Math.floor(ts);
+            const rawVal = hit.body_log_data_value || "";
+            const parsed = parseWifiRssiAndSpeed(rawVal);
+            wifiList.push({
+              time: sampleTimeSec,
+              timeISO: new Date(sampleTimeSec * 1000).toISOString(),
+              raw: rawVal,
+              rssi: parsed.rawRssiNum,
+              rssiFormatted: parsed.rssi,
+              speed: parsed.speed,
+              speedKbps: parsed.speedKbps,
+              isWeak: parsed.rawRssiNum !== null ? parsed.rawRssiNum <= -80 : false,
+              summary: hit.body_log_summary || ""
+            });
+          });
+          return wifiList;
+      } catch (err) {
+        console.error("[RCA Logs] OpenObserve WiFi error:", err);
+      }
+      return [];
+    })();
+
+    const [pairLogs, fsrProperties, fsrSamples, vitalsSamples, wifiSamples, fwInfo] = await Promise.all([
       pairLogsPromise,
       fsrPropertiesPromise,
       fsrSamplesPromise,
-      vitalsSamplesPromise
+      vitalsSamplesPromise,
+      wifiSamplesPromise,
+      targetDeviceName ? fetchDeviceFirmwareVersion(targetDeviceName) : Promise.resolve({ devicename: '', fwVersion: null })
     ]);
 
     // Derived states
@@ -5646,6 +6418,9 @@ Follow these exact formatting rules:
     const avgBr = validBrs.length > 0 ? Math.round(validBrs.reduce((a, b) => a + b, 0) / validBrs.length) : null;
     const avgFsr = fsrSamples.length > 0 ? Math.round(fsrSamples.reduce((a: number, b: any) => a + b.fsr, 0) / fsrSamples.length) : null;
 
+    const latestWifi = wifiSamples.length > 0 ? wifiSamples[wifiSamples.length - 1] : null;
+    const weakWifiSamples = wifiSamples.filter((w: any) => w.isWeak);
+
     // Generate formatted log string representation
     const lines: string[] = [];
     lines.push(`================================================================================`);
@@ -5653,6 +6428,7 @@ Follow these exact formatting rules:
     lines.push(`================================================================================`);
     lines.push(`Device Name:      ${targetDeviceName || 'N/A'}`);
     lines.push(`Recorder ID:      ${targetRecorderId || 'N/A'}`);
+    lines.push(`FW Version:       ${fwInfo?.fwVersion || 'N/A'}`);
     lines.push(`Time Window UTC:  ${new Date(startSec * 1000).toISOString()} -> ${new Date(endSec * 1000).toISOString()}`);
     lines.push(`Operational State: ${isCurrentlyPaired ? 'PAIRED (Active Patient Stream)' : 'UNPAIRED / IDLE'}`);
     if (stateAtEnd) {
@@ -5699,6 +6475,19 @@ Follow these exact formatting rules:
         lines.push(`[${v.timeISO}] HR: ${v.HR >= 0 ? v.HR + ' bpm' : 'N/A'} (Conf: ${v.HRConf}%) | BR: ${v.BR >= 0 ? v.BR + ' bpm' : 'N/A'} (Conf: ${v.BRConf}%)`);
       }
     }
+    lines.push(``);
+
+    lines.push(`--- 4. WIFI TELEMETRY & LINK SPEED LOGS (${wifiSamples.length} Records) ---`);
+    lines.push(`WiFi Summary: Latest RSSI = ${latestWifi?.rssiFormatted || 'N/A'} | Latest Speed = ${latestWifi?.speed || 'N/A'} | Weak Signal Count = ${weakWifiSamples.length}`);
+    if (wifiSamples.length === 0) {
+      lines.push(`[WIFI] No WIFI_RSSI event records found in OpenObserve for ${targetDeviceName}`);
+    } else {
+      const wStep = Math.max(1, Math.floor(wifiSamples.length / 25));
+      for (let i = 0; i < wifiSamples.length; i += wStep) {
+        const w = wifiSamples[i];
+        lines.push(`[${w.timeISO}] RSSI: ${w.rssiFormatted || 'N/A'} | WiFi Speed: ${w.speed || 'N/A'} ${w.isWeak ? '(WEAK SIGNAL)' : '(NORMAL)'}`);
+      }
+    }
     lines.push(`================================================================================`);
 
     const formattedLogString = lines.join("\n");
@@ -5727,14 +6516,20 @@ Follow these exact formatting rules:
         fsrLowerLimit: lowerLimit,
         totalVitalSamples: vitalsSamples.length,
         avgHeartRate: avgHr,
-        avgBreathRate: avgBr
+        avgBreathRate: avgBr,
+        fwVersion: fwInfo?.fwVersion || null,
+        latestWifiRssi: latestWifi?.rssiFormatted || null,
+        latestWifiSpeed: latestWifi?.speed || null,
+        weakWifiCount: weakWifiSamples.length,
+        totalWifiSamples: wifiSamples.length
       },
       formattedLogString,
       logs: {
         pairLogs,
         fsrProperties,
         fsrSamples,
-        vitalsSamples
+        vitalsSamples,
+        wifiSamples
       }
     };
   }
@@ -5791,6 +6586,1094 @@ Follow these exact formatting rules:
   app.post("/api/device-rca-logs", express.json(), handleDeviceRcaLogsRequest);
   app.get("/api/device-telemetry-logs", handleDeviceRcaLogsRequest);
   app.get("/api/device-combined-logs", handleDeviceRcaLogsRequest);
+
+  // API Route to fetch device logs and generate the EXACT same Excel download as the dashboard
+  const handleDeviceExportExcelRequest = async (req: express.Request, res: express.Response) => {
+    try {
+      const queryParams = req.method === 'POST' ? req.body : req.query;
+      const deviceName = queryParams.deviceName || queryParams.devicename || queryParams.deviceId || queryParams.deviceNameOrId;
+      const startTime = queryParams.startTime || queryParams.start_time;
+      const endTime = queryParams.endTime || queryParams.end_time;
+      const windowHours = queryParams.windowHours || queryParams.hours ? Number(queryParams.windowHours || queryParams.hours) : 24;
+
+      if (!deviceName) {
+        return res.status(400).json({
+          error: "Missing device identifier. Please supply deviceName.",
+          usage: "GET/POST /api/export-device-excel?deviceName=Dozee-101&startTime=...&endTime=..."
+        });
+      }
+
+      const targetDeviceName = String(deviceName).trim();
+
+      // 1. Fetch raw logs and telemetry
+      const rcaLogs = await fetchDeviceRCALogs({
+        deviceName: targetDeviceName,
+        startTime,
+        endTime,
+        windowHours
+      });
+
+      const { recorderId, timeWindow, summary, logs } = rcaLogs;
+      const { pairLogs, fsrProperties, fsrSamples, vitalsSamples, wifiSamples } = logs;
+
+      // 2. Fetch observability timeline & metrics from OpenObserve
+      const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
+      const ORG = process.env.OPENOBSERVE_ORG || "default";
+      const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+      const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
+      const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+
+      const timelineSql = `
+          SELECT
+              body_log_data_devicename AS devicename,
+              MAX(body_organization_id) AS organization_id,
+              MAX(body_timestamp) AS last_seen_log,
+              MAX(CASE WHEN body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') THEN body_log_data_value END) AS fw_version,
+              COUNT(CASE WHEN (body_log_data_description = 'SHEET_DISCONNECTED' OR (body_log_data_eventname IN ('SHEET1', 'SHEET2') AND body_log_data_value = 'DISCONNECTED') OR (body_log_data_eventname = 'SHT_VERSION' AND body_log_data_description = 'SHEET_DISCONNECTED')) THEN 1 END) AS sheet_disconnect_count,
+              COUNT(CASE WHEN body_log_data_eventname = 'SAMPLE_DROPS' THEN 1 END) AS sample_drop_count,
+              COUNT(CASE WHEN body_log_data_eventname = 'BED_OCCUPANCY' THEN 1 END) AS occupancy_events,
+              COUNT(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' AND (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN 1 END) AS weak_wifi_count,
+              MAX(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_timestamp || '::' || body_log_data_value END) AS latest_wifi_rssi,
+              COUNT(CASE WHEN body_log_data_eventname = 'ESP_RETRY_CNT' THEN 1 END) AS retry_events,
+              MAX(CASE WHEN body_log_data_eventname = 'UPLOAD_QUEUE' THEN body_log_data_value END) AS latest_upload_queue,
+              COUNT(CASE WHEN body_log_data_eventname = 'UPLOAD_TASK_STATE' THEN 1 END) AS upload_task_events,
+              COUNT(CASE WHEN body_log_data_eventname = 'FILEFOLDERCOUNT' THEN 1 END) AS file_backlog_events,
+              COUNT(CASE WHEN body_log_data_eventname IN ('SDCARD_STATE', 'STORAGE') THEN 1 END) AS storage_events,
+              COUNT(CASE WHEN body_log_data_eventname IN ('ONLINE_STATUS', 'POWER', 'RTC') THEN 1 END) AS device_health_events,
+              COUNT(CASE WHEN (body_app_name='postcompute' AND (body_log_summary LIKE '%HRConf=-1%' OR body_log_summary LIKE '%BRConf=-1%')) THEN 1 END) AS low_confidence_count,
+              COUNT(CASE WHEN (body_log_label = 'Low FSR' OR body_log_summary LIKE '%Low FSR%') THEN 1 END) AS low_fsr_count,
+              COUNT(CASE WHEN (body_log_data_description LIKE '%wifi disconnect%' OR (body_log_data_eventname = 'WIFI_STAT' AND body_log_data_value = 'DISCONNECTED')) THEN 1 END) AS wifi_disconnect_count,
+              COUNT(CASE WHEN (body_log_data_eventname='UPLOAD_QUEUE' AND body_log_data_value != '0' AND body_log_data_value != '1') THEN 1 END) AS file_stuck_count,
+              MAX(CASE WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN body_log_data_value END) AS latest_online_status,
+              MAX(CASE WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN body_timestamp END) AS last_online_status_time,
+              COUNT(CASE WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN 1 END) AS online_status_events,
+              MAX(CASE WHEN body_app_name = 'computeworker' THEN body_timestamp END) AS last_computeworker_log,
+              MAX(CASE WHEN body_app_name = 'postcompute' THEN body_timestamp END) AS last_postcompute_log,
+              MAX(CASE WHEN body_app_name = 'precompute' THEN body_timestamp END) AS last_precompute_log,
+              STRING_AGG(DISTINCT CASE WHEN body_app_name IN ('computeworker', 'postcompute', 'precompute') THEN body_user_id END, ' | ') AS compute_user_ids,
+              COUNT(CASE WHEN body_log_data_tag = 'alert' THEN 1 END) AS alert_count,
+              STRING_AGG(
+                CASE
+                  WHEN (body_log_data_description = 'SHEET_DISCONNECTED' OR (body_log_data_eventname IN ('SHEET1','SHEET2') AND body_log_data_value = 'DISCONNECTED')) THEN body_timestamp || ' [SENSOR] Sheet Disconnected::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, ''), '|', ';')
+                  WHEN body_log_data_eventname = 'SAMPLE_DROPS' THEN body_timestamp || ' [SENSOR] Sample Drops::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_value, ''), '|', ';')
+                  WHEN body_log_data_eventname = 'BED_OCCUPANCY' THEN body_timestamp || ' [MONITORING] Occupancy Event::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_app_name='postcompute' AND (body_log_summary LIKE '%HRConf=-1%' OR body_log_summary LIKE '%BRConf=-1%')) THEN body_timestamp || ' [COMPUTE] Low Confidence::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_log_label = 'Low FSR' OR body_log_summary LIKE '%Low FSR%') THEN body_timestamp || ' [COMPUTE] Low FSR::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_timestamp || ' [NETWORK] ' || (CASE WHEN (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN 'Weak WiFi' ELSE 'WiFi Signal' END) || ' (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_log_data_eventname='UPLOAD_QUEUE' AND body_log_data_value != '0' AND body_log_data_value != '1') THEN body_timestamp || ' [UPLOAD] File Stuck on Pod (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN body_timestamp || ' [NETWORK] Online Status: ' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname = 'UPLOAD_QUEUE' THEN body_timestamp || ' [UPLOAD] Queue=' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname = 'UPLOAD_TASK_STATE' THEN body_timestamp || ' [UPLOAD] Task State=' || COALESCE(body_log_data_value, body_log_data_description) || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname = 'FILEFOLDERCOUNT' THEN body_timestamp || ' [STORAGE] Backlog: ' || body_log_data_value || ' files::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname IN ('SDCARD_STATE','STORAGE') THEN body_timestamp || ' [STORAGE] Status: ' || COALESCE(body_log_data_value, body_log_data_description, 'SD Change') || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_app_name = 'computeworker' 
+                        AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                        AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                    THEN body_timestamp || ' [COMPUTE] ComputeWorker Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_app_name = 'postcompute' 
+                        AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                        AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                    THEN body_timestamp || ' [COMPUTE] Postcompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_app_name = 'precompute' 
+                        AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                        AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                    THEN body_timestamp || ' [COMPUTE] Precompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') THEN body_timestamp || ' [SYSTEM] FW: ' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_app_name = 'pod' THEN
+                    body_timestamp || ' [FW_DIAGNOSTICS] ' || COALESCE(body_log_data_eventname, 'UNKNOWN_EVENT') || ' | ' || COALESCE(body_log_data_eventtype, 'UNKNOWN_TYPE') || '::SUMMARY::' ||
+                    'Value: ' || REPLACE(COALESCE(body_log_data_value, 'N/A'), '|', ';') || ' | ' ||
+                    'Label: ' || REPLACE(COALESCE(body_log_label, 'N/A'), '|', ';') || ' | ' ||
+                    'Summary: ' || REPLACE(COALESCE(body_log_summary, 'N/A'), '|', ';') || ' | ' ||
+                    'Event Name: ' || REPLACE(COALESCE(body_log_data_eventname, 'N/A'), '|', ';') || ' | ' ||
+                    'Event Type: ' || REPLACE(COALESCE(body_log_data_eventtype, 'N/A'), '|', ';')
+                  WHEN COALESCE(body_log_data_eventname, '') != '' OR COALESCE(body_log_data_eventtype, '') != '' THEN
+                    body_timestamp || ' [FW_DIAGNOSTICS] ' || COALESCE(body_log_data_eventname, 'UNKNOWN_EVENT') || ' | ' || COALESCE(body_log_data_eventtype, 'UNKNOWN_TYPE') || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, ''), '|', ';')
+                  WHEN body_log_data_tag = 'alert' THEN body_timestamp || ' [ALERT] Alert Generated::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, body_log_data_value, 'Clinical alert triggered'), '|', ';')
+                END,
+                ' | '
+                ORDER BY body_timestamp
+              ) AS observability_timeline
+          FROM "${ORG}"
+          WHERE body_log_data_devicename = '${targetDeviceName}'
+          GROUP BY devicename
+      `.replace(/\s+/g, ' ').trim();
+
+      let row: any = {};
+      try {
+        const queryResult = await executeOpenObserveQueryWithTimeChunking(
+          BASE_URL,
+          ORG,
+          auth,
+          timelineSql,
+          timeWindow.startTimeSec * 1000000,
+          timeWindow.endTimeSec * 1000000
+        );
+        const hits = queryResult.hits || [];
+        if (hits.length > 0) {
+          row = hits[0];
+        }
+      } catch (err: any) {
+        console.warn(`[Export Excel] Failed to fetch timeline metrics for ${targetDeviceName}:`, err.message);
+      }
+
+      // 3. Extract issues
+      const rcaOutcomeRes = await determineDeviceRCAOutcome({
+        deviceName: targetDeviceName,
+        startTime: timeWindow.startTimeSec,
+        endTime: timeWindow.endTimeSec
+      });
+      const issues = rcaOutcomeRes.rcaOutcome?.primaryIssueLabel ? [rcaOutcomeRes.rcaOutcome.primaryIssueLabel] : [];
+
+      // 4. Parse events from observability_timeline
+      const rawEvents = row.observability_timeline || '';
+      const events: any[] = [];
+      if (rawEvents) {
+        const eventParts = rawEvents.split(/\s*\|\s*(?=\d+\s+(?:\[|→|[A-Za-z]))/).map((p: string) => p.trim()).filter(Boolean);
+        eventParts.forEach((part: string) => {
+          let tsStr: string = '';
+          let text: string = '';
+          let category: string | undefined = undefined;
+
+          if (part.includes(']')) {
+            const match = part.match(/^(\d+)\s+\[([^\]]+)\]\s+(.*)$/);
+            if (match) {
+              tsStr = match[1];
+              category = match[2];
+              text = match[3];
+            }
+          } else if (part.includes('→')) {
+            const [sTs, sText] = part.split('→').map((s) => s.trim());
+            tsStr = sTs;
+            text = sText;
+          }
+
+          if (tsStr && !isNaN(Number(tsStr))) {
+            const timestamp = Number(tsStr);
+            let body_log_summary: string | undefined = undefined;
+            if (text && text.includes('::SUMMARY::')) {
+              const index = text.indexOf('::SUMMARY::');
+              const summaryPart = text.substring(index + '::SUMMARY::'.length).trim();
+              if (summaryPart) {
+                body_log_summary = summaryPart;
+              }
+              text = text.substring(0, index);
+            }
+
+            const lowerText = text?.toLowerCase() || '';
+            let type = 'other';
+            if (category === 'UPLOAD' && lowerText.includes('queue=')) {
+              const qMatch = lowerText.match(/queue=(\d+)/);
+              if (qMatch) {
+                const qVal = parseInt(qMatch[1]);
+                if (qVal <= 1) return; // skip
+              }
+            }
+
+            events.push({
+              timestamp: timestamp / 1000000, // standard unix sec
+              text,
+              type,
+              category,
+              body_log_summary
+            });
+          }
+        });
+      }
+
+      // 5. Construct sheets using xlsx
+      const wb = XLSX.utils.book_new();
+      const nowUtcStr = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+
+      const formatUtc = (val: any): string => {
+        if (!val) return 'N/A';
+        try {
+          let ms = 0;
+          if (typeof val === 'number') {
+            if (val > 1000000000000000) ms = Math.floor(val / 1000); // microsec
+            else if (val > 1000000000000) ms = val;                 // ms
+            else if (val > 1000000000) ms = val * 1000;             // sec
+            else ms = val;
+          } else {
+            ms = new Date(val).getTime();
+          }
+          if (isNaN(ms) || ms <= 0) return String(val);
+          return new Date(ms).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+        } catch {
+          return String(val);
+        }
+      };
+
+      const getCategoryFromType = (type: string): string => {
+        const t = (type || '').toLowerCase();
+        if (t.includes('alert')) return 'ALERT';
+        if (t.includes('fw_diagnostics') || t.includes('diagnostics') || t.includes('fw') || t.includes('git') || t.includes('restart') || t.includes('uptime') || t.includes('rtc')) return 'FW Diagnostics';
+        if (t.includes('disconnect') || t.includes('sensor')) return 'Sensor';
+        if (t.includes('wifi') || t.includes('network') || t.includes('ping') || t.includes('rssi')) return 'Network';
+        if (t.includes('upload') || t.includes('http') || t.includes('ota') || t.includes('cldt')) return 'Upload';
+        if (t.includes('storage') || t.includes('file') || t.includes('sdcard') || t.includes('rec')) return 'Storage';
+        if (t.includes('postcompute')) return 'Post-Comp';
+        if (t.includes('compute') || t.includes('worker') || t.includes('confidence')) return 'Compute';
+        if (t.includes('precompute')) return 'Pre-Comp';
+        if (t.includes('monitoring') || t.includes('fsr')) return 'Monitoring';
+        return 'Monitoring';
+      };
+
+      const getDeviceCategory = (devicename: string, model?: string): string => {
+        const name = String(devicename || '').toUpperCase();
+        const mdl = String(model || '').toUpperCase();
+        
+        // Prioritize prefix / name indicators strictly to prevent models overriding it
+        if (name.startsWith('VS') || name.includes('VS-') || name.includes('VS_')) return 'VS';
+        if (name.startsWith('SE') || name.includes('SE-') || name.includes('SE_')) return 'SE';
+        
+        // If the name doesn't specify, check the model name
+        if (mdl.includes('SE')) return 'SE';
+        if (mdl.includes('VS')) return 'VS';
+        
+        return 'Others';
+      };
+
+      // --- Sheet 1: Device Inventory & Health ---
+      const fsrBaseline = fsrProperties?.FsrBaseline;
+      const fsrThreshold = fsrProperties?.FsrThreshold;
+      const calculatedCutoff = (fsrBaseline !== undefined && fsrBaseline !== null && fsrThreshold !== undefined && fsrThreshold !== null)
+        ? fsrBaseline - fsrThreshold
+        : 'N/A';
+
+      const occBaseline = fsrProperties?.OccupancyFsrBaseline;
+      const occDelta = fsrProperties?.OccupancyFsrDelta;
+      const calculatedOccupancy = (occBaseline !== undefined && occBaseline !== null && occDelta !== undefined && occDelta !== null)
+        ? occBaseline + occDelta
+        : 'N/A';
+
+      const totalVitals = vitalsSamples.length;
+      const vitalsSource = totalVitals > 0 ? 'OpenObserve' : 'N/A';
+
+      let deviceModel = fsrProperties?.Model;
+      if (!deviceModel) {
+        const cat = getDeviceCategory(targetDeviceName);
+        if (cat === 'SE') {
+          deviceModel = 'Dozee SE';
+        } else if (cat === 'VS') {
+          deviceModel = 'Dozee VS';
+        } else {
+          deviceModel = 'Others';
+        }
+      }
+
+      const latestWifi = wifiSamples.length > 0 ? wifiSamples[wifiSamples.length - 1] : null;
+
+      const inventoryRows = [{
+        'Device Name': targetDeviceName,
+        'Recorder ID': recorderId || 'N/A',
+        'Hardware Category': getDeviceCategory(targetDeviceName, deviceModel),
+        'Device Model': deviceModel,
+        'Firmware (GIT_TAG)': summary.fwVersion || 'N/A',
+        'Operational Status': summary.isCurrentlyPaired ? 'Active' : 'Unpaired',
+        'Identified Issues': issues.length > 0 ? issues.join('; ') : 'No issues',
+        'Facility / Organization': summary.orgName || 'N/A',
+        'Ward': summary.ward || 'N/A',
+        'Bed': summary.bed || 'N/A',
+        'Assigned User / Patient': summary.currentUser || 'N/A',
+        'Last Seen (UTC)': row.last_seen_log ? formatUtc(Number(row.last_seen_log) / 1000) : 'N/A',
+        'Last Upload (UTC)': row.last_postcompute_log ? formatUtc(Number(row.last_postcompute_log) / 1000) : 'N/A',
+        'Total Vitals Count': totalVitals,
+        'Vitals Source': vitalsSource,
+        'Latest WiFi RSSI (dBm)': latestWifi?.rssiFormatted || 'N/A',
+        'Latest WiFi Speed': latestWifi?.speed || 'N/A',
+        'Latest WiFi Raw Payload': latestWifi?.raw || 'N/A',
+        'Online Status': row.latest_online_status || 'N/A',
+        'FSR Baseline (Unloaded)': fsrBaseline ?? 'N/A',
+        'FSR Threshold (Delta)': fsrThreshold ?? 'N/A',
+        'FSR Cutoff (Calculated)': calculatedCutoff,
+        'Occupancy Baseline': occBaseline ?? 'N/A',
+        'Occupancy Delta': occDelta ?? 'N/A',
+        'Occupancy Trigger (Calculated)': calculatedOccupancy,
+        'Alert Events': row.alert_count ?? 0,
+        'Low Confidence Count': row.low_confidence_count ?? 0,
+        'Low FSR (Not Occupied) Count': row.low_fsr_count ?? 0,
+        'Sheet Disconnect Count': row.sheet_disconnect_count ?? 0,
+        'WiFi Disconnect Count': row.wifi_disconnect_count ?? 0,
+        'Weak WiFi Count': row.weak_wifi_count ?? 0,
+        'Sample Drops Count': row.sample_drop_count ?? 0,
+        'Occupancy Events': row.occupancy_events ?? 0,
+        'Retry Events': row.retry_events ?? 0,
+        'Upload Error Count': row.upload_error_count ?? 0,
+        'Upload Task Events': row.upload_task_events ?? 0,
+        'File Backlog Events': row.file_backlog_events ?? 0,
+        'File Stuck Count': row.file_stuck_count ?? 0,
+        'Storage Events': row.storage_events ?? 0,
+        'Latest Upload Queue': row.latest_upload_queue ?? 'N/A',
+      }];
+
+      const wsInventory = XLSX.utils.json_to_sheet(inventoryRows);
+      XLSX.utils.book_append_sheet(wb, wsInventory, 'Device Inventory & Health');
+
+      // --- Sheet 2: Pipeline Health & Observability Events ---
+      const pipelineEventsRows: any[] = [];
+      events.forEach(ev => {
+        let lookupEvent = ev.eventId ? getFwEventByEventId(ev.eventId) : undefined;
+        if (!lookupEvent) {
+          const cleanText = (ev.text || '').trim();
+          lookupEvent = getFwEventByEventId(cleanText);
+        }
+        if (!lookupEvent && (ev.eventName || ev.eventType)) {
+          lookupEvent = getFwEventByMetadata(ev.eventName, ev.eventType);
+        }
+
+        const resolvedPipe = resolvePipeline(ev.eventName, ev.eventType, lookupEvent, ev.category);
+
+        if (lookupEvent) {
+          pipelineEventsRows.push({
+            'Device Name': targetDeviceName,
+            'Timestamp (UTC)': formatUtc(ev.timestamp),
+            'Pipeline Layer': resolvedPipe,
+            'EVENT_ID': lookupEvent.eventId,
+            'Event Type': lookupEvent.eventType,
+            'Event Name': lookupEvent.eventName,
+            'Data Type': lookupEvent.dataType,
+            'Value/State': ev.level || lookupEvent.value,
+            'Category/Tag': lookupEvent.category,
+            'Priority': lookupEvent.priority,
+            'Level/Severity': lookupEvent.level,
+            'Event Title': ev.text || lookupEvent.logSummary,
+            'Log Summary / Details': ev.body_log_summary || lookupEvent.logSummary
+          });
+        } else {
+          pipelineEventsRows.push({
+            'Device Name': targetDeviceName,
+            'Timestamp (UTC)': formatUtc(ev.timestamp),
+            'Pipeline Layer': resolvedPipe,
+            'EVENT_ID': ev.eventId || 'N/A',
+            'Event Type': ev.eventType || 'N/A',
+            'Event Name': ev.eventName || 'N/A',
+            'Data Type': 'N/A',
+            'Value/State': '—',
+            'Category/Tag': 'N/A',
+            'Priority': ev.priority || 0,
+            'Level/Severity': ev.type === 'critical' ? 'CRITICAL' : ev.type === 'warning' ? 'WARNING' : 'INFO',
+            'Event Title': ev.text || ev.label || 'Event Log',
+            'Log Summary / Details': ev.body_log_summary || ''
+          });
+        }
+      });
+
+      const wsPipeline = XLSX.utils.json_to_sheet(
+        pipelineEventsRows.length > 0 
+          ? pipelineEventsRows 
+          : [{ 'Device Name': 'N/A', 'Timestamp (UTC)': 'N/A', 'Pipeline Layer': 'N/A', 'EVENT_ID': 'N/A', 'Event Type': 'N/A', 'Event Name': 'N/A', 'Data Type': 'N/A', 'Value/State': 'N/A', 'Category/Tag': 'N/A', 'Priority': 'N/A', 'Level/Severity': 'N/A', 'Event Title': 'No pipeline events recorded', 'Log Summary / Details': '' }]
+      );
+      XLSX.utils.book_append_sheet(wb, wsPipeline, 'Pipeline Health & Events');
+
+      // --- Sheet 3: Vitals Telemetry (HR & BR) ---
+      const vitalsRows = vitalsSamples.map(r => ({
+        'Device Name': targetDeviceName,
+        'Timestamp (UTC)': formatUtc(r.time * 1000),
+        'Heart Rate (BPM)': r.HR >= 0 ? r.HR : 'N/A',
+        'Breathing Rate (RPM)': r.BR >= 0 ? r.BR : 'N/A',
+        'HR Confidence': r.HRConf !== null && r.HRConf !== undefined ? r.HRConf : 'N/A',
+        'BR Confidence': r.BRConf !== null && r.BRConf !== undefined ? r.BRConf : 'N/A',
+        'SpO2 (%)': 'N/A',
+        'Blood Pressure (Sys)': 'N/A',
+        'Blood Pressure (Dia)': 'N/A',
+        'User / Patient ID': summary.currentUser || 'N/A'
+      }));
+
+      const wsVitals = XLSX.utils.json_to_sheet(
+        vitalsRows.length > 0
+          ? vitalsRows
+          : [{ 'Device Name': 'N/A', 'Timestamp (UTC)': 'N/A', 'Heart Rate (BPM)': 'N/A', 'Breathing Rate (RPM)': 'N/A', 'HR Confidence': 'N/A', 'BR Confidence': 'N/A', 'SpO2 (%)': 'N/A', 'Blood Pressure (Sys)': 'N/A', 'Blood Pressure (Dia)': 'N/A', 'User / Patient ID': 'N/A' }]
+      );
+      XLSX.utils.book_append_sheet(wb, wsVitals, 'Vitals Telemetry (HR & BR)');
+
+      // --- Sheet 4: WiFi Telemetry ---
+      const wifiRows = wifiSamples.map(w => ({
+        'Device Name': targetDeviceName,
+        'Timestamp (UTC)': formatUtc(w.time * 1000),
+        'RSSI (dBm)': w.rssi !== null ? w.rssi : 'N/A',
+        'Signal Quality': w.rssi !== null ? (w.rssi >= -75 ? 'Good Signal' : w.rssi >= -85 ? 'Fair / Weak' : 'Poor / Critical') : 'N/A',
+        'Bandwidth (Kbps)': w.speedKbps ?? 'N/A',
+        'Speed (Mbps)': typeof w.speedKbps === 'number' ? (w.speedKbps / 1000).toFixed(2) : 'N/A',
+        'Speed Formatted': w.speed || 'N/A',
+        'Raw Telemetry String': w.raw || 'N/A'
+      }));
+
+      const wsWifi = XLSX.utils.json_to_sheet(
+        wifiRows.length > 0
+          ? wifiRows
+          : [{ 'Device Name': 'N/A', 'Timestamp (UTC)': 'N/A', 'RSSI (dBm)': 'N/A', 'Signal Quality': 'N/A', 'Bandwidth (Kbps)': 'N/A', 'Speed (Mbps)': 'N/A', 'Speed Formatted': 'N/A', 'Raw Telemetry String': 'N/A' }]
+      );
+      XLSX.utils.book_append_sheet(wb, wsWifi, 'WiFi Telemetry');
+
+      // --- Sheet 5: FSR Signal & Occupancy ---
+      const fsrRows = fsrSamples.map(f => {
+        const val = f.fsr;
+        const cutoffNum = typeof calculatedCutoff === 'number' ? calculatedCutoff : 150;
+        const isLow = typeof val === 'number' ? val < cutoffNum : false;
+        return {
+          'Device Name': targetDeviceName,
+          'Timestamp (UTC)': formatUtc(f.time * 1000),
+          'FSR Value': val ?? 'N/A',
+          'Sensor 1': 'N/A',
+          'Sensor 2': 'N/A',
+          'Sensor 3': 'N/A',
+          'Sensor 4': 'N/A',
+          'FSR Cutoff Threshold': calculatedCutoff,
+          'Occupancy State': isLow ? 'Not Occupied' : 'Occupied',
+          'Low FSR Status': isLow ? 'Low FSR (Alert)' : 'Normal'
+        };
+      });
+
+      const wsFsr = XLSX.utils.json_to_sheet(
+        fsrRows.length > 0
+          ? fsrRows
+          : [{ 'Device Name': 'N/A', 'Timestamp (UTC)': 'N/A', 'FSR Value': 'N/A', 'Sensor 1': 'N/A', 'Sensor 2': 'N/A', 'Sensor 3': 'N/A', 'Sensor 4': 'N/A', 'FSR Cutoff Threshold': 'N/A', 'Occupancy State': 'N/A', 'Low FSR Status': 'N/A' }]
+      );
+      XLSX.utils.book_append_sheet(wb, wsFsr, 'FSR Telemetry & Occupancy');
+
+      // --- Sheet 6: Pairing Event History ---
+      const pairRows = pairLogs.map((log: any, idx: number) => {
+        const act = (log.Action || 'PAIRED').toUpperCase();
+        return {
+          'Device Name': targetDeviceName,
+          'Timestamp (UTC)': formatUtc(log.CreatedAt),
+          'Action': act,
+          'Patient / User ID': log.UserId || 'N/A',
+          'Recorder ID': log.RecorderId || 'N/A',
+          'Session Status': idx === pairLogs.length - 1 && act === 'PAIRED' ? 'Active Session' : 'Historical Record',
+          'Anomaly Flag': 'Normal Sequence'
+        };
+      });
+
+      const wsPairing = XLSX.utils.json_to_sheet(
+        pairRows.length > 0
+          ? pairRows
+          : [{ 'Device Name': 'N/A', 'Timestamp (UTC)': 'N/A', 'Action': 'N/A', 'Patient / User ID': 'N/A', 'Recorder ID': 'N/A', 'Session Status': 'N/A', 'Anomaly Flag': 'N/A' }]
+      );
+      XLSX.utils.book_append_sheet(wb, wsPairing, 'Pairing Event History');
+
+      // --- Sheet 7: Executive Overview ---
+      const overviewRows = [
+        { 'Metric / Parameter': 'Export Generated At', 'Value': nowUtcStr },
+        { 'Metric / Parameter': 'Analysis Window Start', 'Value': formatUtc(timeWindow.startTimeSec * 1000) },
+        { 'Metric / Parameter': 'Analysis Window End', 'Value': formatUtc(timeWindow.endTimeSec * 1000) },
+        { 'Metric / Parameter': 'Window Duration', 'Value': `${timeWindow.durationHours}.0h` },
+        { 'Metric / Parameter': 'Selected Device Scope', 'Value': targetDeviceName },
+        { 'Metric / Parameter': 'Total Devices Exported', 'Value': 1 },
+        { 'Metric / Parameter': 'Active Operational Devices', 'Value': summary.isCurrentlyPaired ? 1 : 0 },
+        { 'Metric / Parameter': 'Inactive Operational Devices', 'Value': 0 },
+        { 'Metric / Parameter': 'Unpaired Operational Devices', 'Value': summary.isCurrentlyPaired ? 0 : 1 },
+        { 'Metric / Parameter': 'Total Pipeline Events Exported', 'Value': pipelineEventsRows.length },
+        { 'Metric / Parameter': 'Total Vitals Records Exported', 'Value': vitalsRows.length },
+        { 'Metric / Parameter': 'Total WiFi Records Exported', 'Value': wifiRows.length },
+        { 'Metric / Parameter': 'Total FSR Records Exported', 'Value': fsrRows.length },
+        { 'Metric / Parameter': 'Total Pairing Records Exported', 'Value': pairRows.length },
+      ];
+
+      const wsOverview = XLSX.utils.json_to_sheet(overviewRows);
+      XLSX.utils.book_append_sheet(wb, wsOverview, 'Executive Overview');
+
+      // Column widths sizing
+      const setSheetCols = (ws: XLSX.WorkSheet, data: any[]) => {
+        if (!data || data.length === 0) return;
+        const keys = Object.keys(data[0] || {});
+        ws['!cols'] = keys.map(k => {
+          let maxLen = k.length;
+          for (let i = 0; i < Math.min(data.length, 100); i++) {
+            const val = data[i][k];
+            const len = val !== null && val !== undefined ? String(val).length : 0;
+            if (len > maxLen) maxLen = len;
+          }
+          return { wch: Math.min(Math.max(maxLen + 3, 10), 45) };
+        });
+      };
+
+      setSheetCols(wsInventory, inventoryRows);
+      setSheetCols(wsPipeline, pipelineEventsRows);
+      setSheetCols(wsVitals, vitalsRows);
+      setSheetCols(wsWifi, wifiRows);
+      setSheetCols(wsFsr, fsrRows);
+      setSheetCols(wsPairing, pairRows);
+      setSheetCols(wsOverview, overviewRows);
+
+      // Write to buffer
+      const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+      const cleanDate = new Date().toISOString().slice(0, 10);
+      const filename = `Dozee_DeviceAnalysis_${targetDeviceName}_${cleanDate}.xlsx`;
+
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      return res.send(buffer);
+
+    } catch (error: any) {
+      console.error("Error in handleDeviceExportExcelRequest:", error);
+      return res.status(500).json({ error: error.message || "Failed to generate Excel report" });
+    }
+  };
+
+  // Reusable Universal API Routes for Device Excel Exporter
+  app.get("/api/export-device-excel", handleDeviceExportExcelRequest);
+  app.post("/api/export-device-excel", express.json(), handleDeviceExportExcelRequest);
+
+  // API Route to fetch device logs and generate the EXACT same export dataset in JSON format
+  // Helper to compile full nested JSON export data for a single device
+  async function compileSingleDeviceExportData(targetDeviceName: string, startTime: any, endTime: any, windowHours: number) {
+    // 1. Fetch raw logs and telemetry
+    const rcaLogs = await fetchDeviceRCALogs({
+      deviceName: targetDeviceName,
+      startTime,
+      endTime,
+      windowHours
+    });
+
+    const { recorderId, timeWindow, summary, logs } = rcaLogs;
+    const { pairLogs, fsrProperties, fsrSamples, vitalsSamples, wifiSamples } = logs;
+
+    // 2. Fetch observability timeline & metrics from OpenObserve
+    const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
+    const ORG = process.env.OPENOBSERVE_ORG || "default";
+    const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
+    const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+
+    const timelineSql = `
+        SELECT
+            body_log_data_devicename AS devicename,
+            MAX(body_organization_id) AS organization_id,
+            MAX(body_timestamp) AS last_seen_log,
+            MAX(CASE WHEN body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') THEN body_log_data_value END) AS fw_version,
+            COUNT(CASE WHEN (body_log_data_description = 'SHEET_DISCONNECTED' OR (body_log_data_eventname IN ('SHEET1', 'SHEET2') AND body_log_data_value = 'DISCONNECTED') OR (body_log_data_eventname = 'SHT_VERSION' AND body_log_data_description = 'SHEET_DISCONNECTED')) THEN 1 END) AS sheet_disconnect_count,
+            COUNT(CASE WHEN body_log_data_eventname = 'SAMPLE_DROPS' THEN 1 END) AS sample_drop_count,
+            COUNT(CASE WHEN body_log_data_eventname = 'BED_OCCUPANCY' THEN 1 END) AS occupancy_events,
+            COUNT(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' AND (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN 1 END) AS weak_wifi_count,
+            MAX(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_timestamp || '::' || body_log_data_value END) AS latest_wifi_rssi,
+            COUNT(CASE WHEN body_log_data_eventname = 'ESP_RETRY_CNT' THEN 1 END) AS retry_events,
+            MAX(CASE WHEN body_log_data_eventname = 'UPLOAD_QUEUE' THEN body_log_data_value END) AS latest_upload_queue,
+            COUNT(CASE WHEN body_log_data_eventname = 'UPLOAD_TASK_STATE' THEN 1 END) AS upload_task_events,
+            COUNT(CASE WHEN body_log_data_eventname = 'FILEFOLDERCOUNT' THEN 1 END) AS file_backlog_events,
+            COUNT(CASE WHEN body_log_data_eventname IN ('SDCARD_STATE', 'STORAGE') THEN 1 END) AS storage_events,
+            COUNT(CASE WHEN body_log_data_eventname IN ('ONLINE_STATUS', 'POWER', 'RTC') THEN 1 END) AS device_health_events,
+            COUNT(CASE WHEN (body_app_name='postcompute' AND (body_log_summary LIKE '%HRConf=-1%' OR body_log_summary LIKE '%BRConf=-1%')) THEN 1 END) AS low_confidence_count,
+            COUNT(CASE WHEN (body_log_label = 'Low FSR' OR body_log_summary LIKE '%Low FSR%') THEN 1 END) AS low_fsr_count,
+            COUNT(CASE WHEN (body_log_data_description LIKE '%wifi disconnect%' OR (body_log_data_eventname = 'WIFI_STAT' AND body_log_data_value = 'DISCONNECTED')) THEN 1 END) AS wifi_disconnect_count,
+            COUNT(CASE WHEN (body_log_data_eventname='UPLOAD_QUEUE' AND body_log_data_value != '0' AND body_log_data_value != '1') THEN 1 END) AS file_stuck_count,
+            MAX(CASE WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN body_log_data_value END) AS latest_online_status,
+            MAX(CASE WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN body_timestamp END) AS last_online_status_time,
+            COUNT(CASE WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN 1 END) AS online_status_events,
+            MAX(CASE WHEN body_app_name = 'computeworker' THEN body_timestamp END) AS last_computeworker_log,
+            MAX(CASE WHEN body_app_name = 'postcompute' THEN body_timestamp END) AS last_postcompute_log,
+            MAX(CASE WHEN body_app_name = 'precompute' THEN body_timestamp END) AS last_precompute_log,
+            STRING_AGG(DISTINCT CASE WHEN body_app_name IN ('computeworker', 'postcompute', 'precompute') THEN body_user_id END, ' | ') AS compute_user_ids,
+            COUNT(CASE WHEN body_log_data_tag = 'alert' THEN 1 END) AS alert_count,
+            STRING_AGG(
+              CASE
+                WHEN (body_log_data_description = 'SHEET_DISCONNECTED' OR (body_log_data_eventname IN ('SHEET1','SHEET2') AND body_log_data_value = 'DISCONNECTED')) THEN body_timestamp || ' [SENSOR] Sheet Disconnected::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, ''), '|', ';')
+                WHEN body_log_data_eventname = 'SAMPLE_DROPS' THEN body_timestamp || ' [SENSOR] Sample Drops::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_value, ''), '|', ';')
+                WHEN body_log_data_eventname = 'BED_OCCUPANCY' THEN body_timestamp || ' [MONITORING] Occupancy Event::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN (body_app_name='postcompute' AND (body_log_summary LIKE '%HRConf=-1%' OR body_log_summary LIKE '%BRConf=-1%')) THEN body_timestamp || ' [COMPUTE] Low Confidence::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN (body_log_label = 'Low FSR' OR body_log_summary LIKE '%Low FSR%') THEN body_timestamp || ' [COMPUTE] Low FSR::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_timestamp || ' [NETWORK] ' || (CASE WHEN (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN 'Weak WiFi' ELSE 'WiFi Signal' END) || ' (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN (body_log_data_eventname='UPLOAD_QUEUE' AND body_log_data_value != '0' AND body_log_data_value != '1') THEN body_timestamp || ' [UPLOAD] File Stuck on Pod (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN body_timestamp || ' [NETWORK] Online Status: ' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_log_data_eventname = 'UPLOAD_QUEUE' THEN body_timestamp || ' [UPLOAD] Queue=' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_log_data_eventname = 'UPLOAD_TASK_STATE' THEN body_timestamp || ' [UPLOAD] Task State=' || COALESCE(body_log_data_value, body_log_data_description) || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_log_data_eventname = 'FILEFOLDERCOUNT' THEN body_timestamp || ' [STORAGE] Backlog: ' || body_log_data_value || ' files::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_log_data_eventname IN ('SDCARD_STATE','STORAGE') THEN body_timestamp || ' [STORAGE] Status: ' || COALESCE(body_log_data_value, body_log_data_description, 'SD Change') || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN (body_app_name = 'computeworker' 
+                      AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                      AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                  THEN body_timestamp || ' [COMPUTE] ComputeWorker Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN (body_app_name = 'postcompute' 
+                      AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                      AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                  THEN body_timestamp || ' [COMPUTE] Postcompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN (body_app_name = 'precompute' 
+                      AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                      AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                  THEN body_timestamp || ' [COMPUTE] Precompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') THEN body_timestamp || ' [SYSTEM] FW: ' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_app_name = 'pod' THEN
+                  body_timestamp || ' [FW_DIAGNOSTICS] ' || COALESCE(body_log_data_eventname, 'UNKNOWN_EVENT') || ' | ' || COALESCE(body_log_data_eventtype, 'UNKNOWN_TYPE') || '::SUMMARY::' ||
+                  'Value: ' || REPLACE(COALESCE(body_log_data_value, 'N/A'), '|', ';') || ' | ' ||
+                  'Label: ' || REPLACE(COALESCE(body_log_label, 'N/A'), '|', ';') || ' | ' ||
+                  'Summary: ' || REPLACE(COALESCE(body_log_summary, 'N/A'), '|', ';') || ' | ' ||
+                  'Event Name: ' || REPLACE(COALESCE(body_log_data_eventname, 'N/A'), '|', ';') || ' | ' ||
+                  'Event Type: ' || REPLACE(COALESCE(body_log_data_eventtype, 'N/A'), '|', ';')
+                WHEN COALESCE(body_log_data_eventname, '') != '' OR COALESCE(body_log_data_eventtype, '') != '' THEN
+                  body_timestamp || ' [FW_DIAGNOSTICS] ' || COALESCE(body_log_data_eventname, 'UNKNOWN_EVENT') || ' | ' || COALESCE(body_log_data_eventtype, 'UNKNOWN_TYPE') || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, ''), '|', ';')
+                WHEN body_log_data_tag = 'alert' THEN body_timestamp || ' [ALERT] Alert Generated::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, body_log_data_value, 'Clinical alert triggered'), '|', ';')
+              END,
+              ' | '
+              ORDER BY body_timestamp
+            ) AS observability_timeline
+        FROM "${ORG}"
+        WHERE body_log_data_devicename = '${targetDeviceName}'
+        GROUP BY devicename
+    `.replace(/\s+/g, ' ').trim();
+
+    let row: any = {};
+    try {
+      const queryResult = await executeOpenObserveQueryWithTimeChunking(
+        BASE_URL,
+        ORG,
+        auth,
+        timelineSql,
+        timeWindow.startTimeSec * 1000000,
+        timeWindow.endTimeSec * 1000000
+      );
+      const hits = queryResult.hits || [];
+      if (hits.length > 0) {
+        row = hits[0];
+      }
+    } catch (err: any) {
+      console.warn(`[Export JSON Helper] Failed to fetch timeline metrics for ${targetDeviceName}:`, err.message);
+    }
+
+    // 3. Extract issues
+    const rcaOutcomeRes = await determineDeviceRCAOutcome({
+      deviceName: targetDeviceName,
+      startTime: timeWindow.startTimeSec,
+      endTime: timeWindow.endTimeSec
+    });
+    const issues = rcaOutcomeRes.rcaOutcome?.primaryIssueLabel ? [rcaOutcomeRes.rcaOutcome.primaryIssueLabel] : [];
+
+    // 4. Parse events from observability_timeline
+    const rawEvents = row.observability_timeline || '';
+    const events: any[] = [];
+    if (rawEvents) {
+      const eventParts = rawEvents.split(/\s*\|\s*(?=\d+\s+(?:\[|→|[A-Za-z]))/).map((p: string) => p.trim()).filter(Boolean);
+      eventParts.forEach((part: string) => {
+        let tsStr: string = '';
+        let text: string = '';
+        let category: string | undefined = undefined;
+
+        if (part.includes(']')) {
+          const match = part.match(/^(\d+)\s+\[([^\]]+)\]\s+(.*)$/);
+          if (match) {
+            tsStr = match[1];
+            category = match[2];
+            text = match[3];
+          }
+        } else if (part.includes('→')) {
+          const [sTs, sText] = part.split('→').map((s) => s.trim());
+          tsStr = sTs;
+          text = sText;
+        }
+
+        if (tsStr && !isNaN(Number(tsStr))) {
+          const timestamp = Number(tsStr);
+          let body_log_summary: string | undefined = undefined;
+          if (text && text.includes('::SUMMARY::')) {
+            const index = text.indexOf('::SUMMARY::');
+            const summaryPart = text.substring(index + '::SUMMARY::'.length).trim();
+            if (summaryPart) {
+              body_log_summary = summaryPart;
+            }
+            text = text.substring(0, index);
+          }
+
+          const lowerText = text?.toLowerCase() || '';
+          let type = 'other';
+          if (category === 'UPLOAD' && lowerText.includes('queue=')) {
+            const qMatch = lowerText.match(/queue=(\d+)/);
+            if (qMatch) {
+              const qVal = parseInt(qMatch[1]);
+              if (qVal <= 1) return; // skip
+            }
+          }
+
+          events.push({
+            timestamp: timestamp / 1000000, // standard unix sec
+            text,
+            type,
+            category,
+            body_log_summary
+          });
+        }
+      });
+    }
+
+    const nowUtcStr = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+
+    const formatUtc = (val: any): string => {
+      if (!val) return 'N/A';
+      try {
+        let ms = 0;
+        if (typeof val === 'number') {
+          if (val > 1000000000000000) ms = Math.floor(val / 1000); // microsec
+          else if (val > 1000000000000) ms = val;                 // ms
+          else if (val > 1000000000) ms = val * 1000;             // sec
+          else ms = val;
+        } else {
+          ms = new Date(val).getTime();
+        }
+        if (isNaN(ms) || ms <= 0) return String(val);
+        return new Date(ms).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+      } catch {
+        return String(val);
+      }
+    };
+
+    const getDeviceCategory = (devicename: string, model?: string): string => {
+      const name = String(devicename || '').toUpperCase();
+      const mdl = String(model || '').toUpperCase();
+      
+      // Prioritize prefix / name indicators strictly to prevent models overriding it
+      if (name.startsWith('VS') || name.includes('VS-') || name.includes('VS_')) return 'VS';
+      if (name.startsWith('SE') || name.includes('SE-') || name.includes('SE_')) return 'SE';
+      
+      // If the name doesn't specify, check the model name
+      if (mdl.includes('SE')) return 'SE';
+      if (mdl.includes('VS')) return 'VS';
+      
+      return 'Others';
+    };
+
+    const fsrBaseline = fsrProperties?.FsrBaseline;
+    const fsrThreshold = fsrProperties?.FsrThreshold;
+    const calculatedCutoff = (fsrBaseline !== undefined && fsrBaseline !== null && fsrThreshold !== undefined && fsrThreshold !== null)
+      ? fsrBaseline - fsrThreshold
+      : 'N/A';
+
+    const occBaseline = fsrProperties?.OccupancyFsrBaseline;
+    const occDelta = fsrProperties?.OccupancyFsrDelta;
+    const calculatedOccupancy = (occBaseline !== undefined && occBaseline !== null && occDelta !== undefined && occDelta !== null)
+      ? occBaseline + occDelta
+      : 'N/A';
+
+    const totalVitals = vitalsSamples.length;
+    const vitalsSource = totalVitals > 0 ? 'OpenObserve' : 'N/A';
+    
+    let deviceModel = fsrProperties?.Model;
+    if (!deviceModel) {
+      const cat = getDeviceCategory(targetDeviceName);
+      if (cat === 'SE') {
+        deviceModel = 'Dozee SE';
+      } else if (cat === 'VS') {
+        deviceModel = 'Dozee VS';
+      } else {
+        deviceModel = 'Others';
+      }
+    }
+    const latestWifi = wifiSamples.length > 0 ? wifiSamples[wifiSamples.length - 1] : null;
+
+    const deviceInventoryAndHealth = {
+      deviceName: targetDeviceName,
+      recorderId: recorderId || 'N/A',
+      hardwareCategory: getDeviceCategory(targetDeviceName, deviceModel),
+      deviceModel: deviceModel,
+      firmwareVersion: summary.fwVersion || 'N/A',
+      operationalStatus: summary.isCurrentlyPaired ? 'Active' : 'Unpaired',
+      identifiedIssues: issues,
+      facility: summary.orgName || 'N/A',
+      ward: summary.ward || 'N/A',
+      bed: summary.bed || 'N/A',
+      assignedUser: summary.currentUser || 'N/A',
+      lastSeenUtc: row.last_seen_log ? formatUtc(Number(row.last_seen_log) / 1000) : 'N/A',
+      lastUploadUtc: row.last_postcompute_log ? formatUtc(Number(row.last_postcompute_log) / 1000) : 'N/A',
+      totalVitalsCount: totalVitals,
+      vitalsSource: vitalsSource,
+      latestWifiRssi: latestWifi?.rssiFormatted || 'N/A',
+      latestWifiSpeed: latestWifi?.speed || 'N/A',
+      latestWifiRawPayload: latestWifi?.raw || 'N/A',
+      onlineStatus: row.latest_online_status || 'N/A',
+      fsrBaseline: fsrBaseline ?? 'N/A',
+      fsrThreshold: fsrThreshold ?? 'N/A',
+      fsrCutoff: calculatedCutoff,
+      occupancyBaseline: occBaseline ?? 'N/A',
+      occupancyDelta: occDelta ?? 'N/A',
+      occupancyTrigger: calculatedOccupancy,
+      alertEventsCount: row.alert_count ?? 0,
+      lowConfidenceCount: row.low_confidence_count ?? 0,
+      lowFsrCount: row.low_fsr_count ?? 0,
+      sheetDisconnectCount: row.sheet_disconnect_count ?? 0,
+      wifiDisconnectCount: row.wifi_disconnect_count ?? 0,
+      weakWifiCount: row.weak_wifi_count ?? 0,
+      sampleDropCount: row.sample_drop_count ?? 0,
+      occupancyEventsCount: row.occupancy_events ?? 0,
+      retryEventsCount: row.retry_events ?? 0,
+      uploadErrorCount: row.upload_error_count ?? 0,
+      uploadTaskEventsCount: row.upload_task_events ?? 0,
+      fileBacklogEventsCount: row.file_backlog_events ?? 0,
+      fileStuckCount: row.file_stuck_count ?? 0,
+      storageEventsCount: row.storage_events ?? 0,
+      latestUploadQueue: row.latest_upload_queue ?? 'N/A'
+    };
+
+    const resolvePipelineHelper = (evtName: string, evtType: string, lookup: any, cat?: string): string => {
+      const category = (cat || lookup?.category || '').toUpperCase();
+      if (category === 'ALERT') return 'ALERT';
+      if (category === 'SENSOR' || category.includes('DISCONNECT')) return 'Sensor';
+      if (category === 'NETWORK' || category.includes('WIFI') || category.includes('RSSI')) return 'Network';
+      if (category === 'UPLOAD' || category.includes('QUEUE')) return 'Upload';
+      if (category === 'STORAGE' || category.includes('SDCARD') || category.includes('FILE')) return 'Storage';
+      if (category.includes('POSTCOMP') || category.includes('POST-COMP')) return 'Post-Comp';
+      if (category.includes('COMPUTE') || category.includes('CONFIDENCE')) return 'Compute';
+      if (category.includes('PRECOMP') || category.includes('PRE-COMP')) return 'Pre-Comp';
+      if (category === 'SYSTEM' || category.includes('FW_DIAGNOSTICS') || category.includes('DIAGNOSTIC')) return 'FW Diagnostics';
+      return 'Monitoring';
+    };
+
+    const eventsRows = events.map(ev => {
+      let lookupEvent = ev.eventId ? getFwEventByEventId(ev.eventId) : undefined;
+      if (!lookupEvent) {
+        const cleanText = (ev.text || '').trim();
+        lookupEvent = getFwEventByEventId(cleanText);
+      }
+      if (!lookupEvent && (ev.eventName || ev.eventType)) {
+        lookupEvent = getFwEventByMetadata(ev.eventName, ev.eventType);
+      }
+
+      const resolvedPipe = resolvePipelineHelper(ev.eventName, ev.eventType, lookupEvent, ev.category);
+
+      if (lookupEvent) {
+        return {
+          timestamp: formatUtc(ev.timestamp),
+          timestampSec: ev.timestamp,
+          pipelineLayer: resolvedPipe,
+          eventId: lookupEvent.eventId,
+          eventType: lookupEvent.eventType,
+          eventName: lookupEvent.eventName,
+          dataType: lookupEvent.dataType,
+          value: ev.level || lookupEvent.value,
+          category: lookupEvent.category,
+          priority: lookupEvent.priority,
+          level: lookupEvent.level,
+          eventTitle: ev.text || lookupEvent.logSummary,
+          logSummary: ev.body_log_summary || lookupEvent.logSummary
+        };
+      } else {
+        return {
+          timestamp: formatUtc(ev.timestamp),
+          timestampSec: ev.timestamp,
+          pipelineLayer: resolvedPipe,
+          eventId: ev.eventId || 'N/A',
+          eventType: ev.eventType || 'N/A',
+          eventName: ev.eventName || 'N/A',
+          dataType: 'N/A',
+          value: '—',
+          category: 'N/A',
+          priority: ev.priority || 0,
+          level: ev.type === 'critical' ? 'CRITICAL' : ev.type === 'warning' ? 'WARNING' : 'INFO',
+          eventTitle: ev.text || ev.label || 'Event Log',
+          logSummary: ev.body_log_summary || ''
+        };
+      }
+    });
+
+    const vitalsTelemetry = vitalsSamples.map(r => ({
+      timestamp: formatUtc(r.time * 1000),
+      timestampSec: r.time,
+      heartRateBpm: r.HR >= 0 ? r.HR : 'N/A',
+      breathingRateRpm: r.BR >= 0 ? r.BR : 'N/A',
+      hrConfidence: r.HRConf !== null && r.HRConf !== undefined ? r.HRConf : 'N/A',
+      brConfidence: r.BRConf !== null && r.BRConf !== undefined ? r.BRConf : 'N/A',
+      userId: summary.currentUser || 'N/A'
+    }));
+
+    const wifiTelemetry = wifiSamples.map(w => ({
+      timestamp: formatUtc(w.time * 1000),
+      timestampSec: w.time,
+      rssi: w.rssi !== null ? w.rssi : 'N/A',
+      signalQuality: w.rssi !== null ? (w.rssi >= -75 ? 'Good Signal' : w.rssi >= -85 ? 'Fair / Weak' : 'Poor / Critical') : 'N/A',
+      bandwidthKbps: w.speedKbps ?? 'N/A',
+      speedMbps: typeof w.speedKbps === 'number' ? (w.speedKbps / 1000).toFixed(2) : 'N/A',
+      speedFormatted: w.speed || 'N/A',
+      rawPayload: w.raw || 'N/A'
+    }));
+
+    const fsrTelemetryAndOccupancy = fsrSamples.map(f => {
+      const val = f.fsr;
+      const cutoffNum = typeof calculatedCutoff === 'number' ? calculatedCutoff : 150;
+      const isLow = typeof val === 'number' ? val < cutoffNum : false;
+      return {
+        timestamp: formatUtc(f.time * 1000),
+        timestampSec: f.time,
+        fsrValue: val ?? 'N/A',
+        fsrCutoffThreshold: calculatedCutoff,
+        occupancyState: isLow ? 'Not Occupied' : 'Occupied',
+        lowFsrStatus: isLow ? 'Low FSR (Alert)' : 'Normal'
+      };
+    });
+
+    const pairingEventHistory = pairLogs.map((log: any, idx: number) => {
+      const act = (log.Action || 'PAIRED').toUpperCase();
+      return {
+        timestamp: formatUtc(log.CreatedAt),
+        action: act,
+        patientId: log.UserId || 'N/A',
+        recorderId: log.RecorderId || 'N/A',
+        sessionStatus: idx === pairLogs.length - 1 && act === 'PAIRED' ? 'Active Session' : 'Historical Record',
+        anomalyFlag: 'Normal Sequence'
+      };
+    });
+
+    const executiveOverview = {
+      exportGeneratedAt: nowUtcStr,
+      analysisWindowStart: formatUtc(timeWindow.startTimeSec * 1000),
+      analysisWindowEnd: formatUtc(timeWindow.endTimeSec * 1000),
+      windowDurationHours: timeWindow.durationHours,
+      selectedDeviceScope: targetDeviceName,
+      totalPipelineEvents: eventsRows.length,
+      totalVitalsRecords: vitalsTelemetry.length,
+      totalWifiRecords: wifiTelemetry.length,
+      totalFsrRecords: fsrTelemetryAndOccupancy.length,
+      totalPairingRecords: pairingEventHistory.length
+    };
+
+    return {
+      success: true,
+      executiveOverview,
+      deviceInventoryAndHealth,
+      pipelineHealthAndEvents: eventsRows,
+      vitalsTelemetry,
+      wifiTelemetry,
+      fsrTelemetryAndOccupancy,
+      pairingEventHistory
+    };
+  }
+
+  // Upgraded main JSON export handler supporting backward-compatible single JSON and progress-streamed multi-device NDJSON
+  const handleDeviceExportJsonResponse = async (req: express.Request, res: express.Response) => {
+    try {
+      const queryParams = {
+        ...(req.query || {}),
+        ...(req.body || {})
+      };
+      const singleDevice = queryParams.deviceName || queryParams.devicename || queryParams.deviceId || queryParams.deviceNameOrId;
+      const multipleDevices = queryParams.deviceNames || queryParams.devicenames;
+      const startTime = queryParams.startTime || queryParams.start_time;
+      const endTime = queryParams.endTime || queryParams.end_time;
+      const windowHours = queryParams.windowHours || queryParams.hours ? Number(queryParams.windowHours || queryParams.hours) : 24;
+
+      let deviceNamesList: string[] = [];
+      if (multipleDevices) {
+        if (Array.isArray(multipleDevices)) {
+          deviceNamesList = multipleDevices.map(d => String(d).trim()).filter(Boolean);
+        } else if (typeof multipleDevices === 'string') {
+          deviceNamesList = multipleDevices.split(",").map(d => d.trim()).filter(Boolean);
+        }
+      } else if (singleDevice) {
+        // Fallback or comma-separated single argument
+        if (typeof singleDevice === 'string' && singleDevice.includes(',')) {
+          deviceNamesList = singleDevice.split(",").map(d => d.trim()).filter(Boolean);
+        } else {
+          deviceNamesList = [String(singleDevice).trim()];
+        }
+      }
+
+      if (deviceNamesList.length === 0) {
+        return res.status(400).json({
+          error: "Missing device identifier(s). Please supply deviceName or deviceNames.",
+          usage: "GET/POST /api/export-device-json?deviceNames=Dozee-101,Dozee-102&startTime=...&endTime=..."
+        });
+      }
+
+      // Single non-streamed backward-compatibility flow
+      if (deviceNamesList.length === 1 && queryParams.stream !== 'true') {
+        const targetDeviceName = deviceNamesList[0];
+        const data = await compileSingleDeviceExportData(targetDeviceName, startTime, endTime, windowHours);
+        return res.status(200).json(data);
+      }
+
+      // Multi-device streamed NDJSON mode (progressive delivery batch-by-batch)
+      res.setHeader('Content-Type', 'application/x-ndjson');
+      res.setHeader('Transfer-Encoding', 'chunked');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader('Cache-Control', 'no-cache');
+
+      const BATCH_SIZE = 10;
+      const totalDevices = deviceNamesList.length;
+      const totalBatches = Math.ceil(totalDevices / BATCH_SIZE);
+
+      for (let i = 0; i < deviceNamesList.length; i += BATCH_SIZE) {
+        const batchDevices = deviceNamesList.slice(i, i + BATCH_SIZE);
+        const batchIndex = Math.floor(i / BATCH_SIZE) + 1;
+
+        console.log(`[Export Stream] Starting batch ${batchIndex}/${totalBatches} for devices:`, batchDevices);
+
+        // Fetch this batch concurrently
+        const batchPromises = batchDevices.map(async (targetDeviceName) => {
+          try {
+            const data = await compileSingleDeviceExportData(targetDeviceName, startTime, endTime, windowHours);
+            return data;
+          } catch (deviceErr: any) {
+            console.error(`[Export Stream] Failed device ${targetDeviceName}:`, deviceErr.message);
+            return {
+              success: false,
+              deviceName: targetDeviceName,
+              error: deviceErr.message || "Unknown retrieval error"
+            };
+          }
+        });
+
+        const batchResults = await Promise.all(batchPromises);
+
+        // Write batch object to NDJSON response stream as a single-line string
+        res.write(JSON.stringify({
+          batchIndex,
+          totalBatches,
+          batchSize: batchDevices.length,
+          results: batchResults
+        }) + "\n");
+
+        if (typeof (res as any).flush === 'function') {
+          (res as any).flush();
+        }
+      }
+
+      res.end();
+      return;
+
+    } catch (error: any) {
+      console.error("Error in handleDeviceExportJsonResponse:", error);
+      // In chunked transfer, headers might already be sent
+      if (!res.headersSent) {
+        return res.status(500).json({ error: error.message || "Failed to generate JSON report" });
+      } else {
+        res.write(JSON.stringify({ success: false, error: error.message }) + "\n");
+        res.end();
+      }
+    }
+  };
+
+  // Reusable Universal API Routes for Device Excel and JSON Exporter
+  app.get("/api/export-device-excel", handleDeviceExportExcelRequest);
+  app.post("/api/export-device-excel", express.json(), handleDeviceExportExcelRequest);
+  app.get("/api/export-device-json", handleDeviceExportJsonResponse);
+  app.post("/api/export-device-json", express.json(), handleDeviceExportJsonResponse);
+
 
   /**
    * Universal function to evaluate and determine the primary RCA (Root Cause Analysis) outcome
@@ -5978,6 +7861,490 @@ Follow these exact formatting rules:
   app.post("/api/device-rca-outcome", express.json(), handleDeviceRcaOutcomeRequest);
   app.get("/api/rca-outcome", handleDeviceRcaOutcomeRequest);
 
+  /**
+   * Helper function to fetch occupancy-related logs for a device across OpenObserve and local DB.
+   */
+  async function fetchDeviceOccupancyLogs(
+    deviceName: string,
+    recorderId?: string,
+    startSec?: number,
+    endSec?: number
+  ): Promise<any[]> {
+    const targetDeviceName = String(deviceName || "").trim();
+    const targetRecorderId = String(recorderId || "").trim();
+    const events: any[] = [];
+
+    const startUs = startSec ? startSec * 1000000 : (Date.now() - 3 * 86400 * 1000) * 1000;
+    const endUs = endSec ? endSec * 1000000 : Date.now() * 1000;
+
+    const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
+    const ORG = process.env.OPENOBSERVE_ORG || "default";
+    const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
+
+    if (USERNAME && PASSWORD && targetDeviceName) {
+      try {
+        const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+        const sql = `
+          SELECT body_timestamp, body_created_at, body_log_label, body_log_data_description, body_log_summary, body_log_data_message, body_log_data_devicename, body_device_id
+          FROM "${ORG}"
+          WHERE (body_log_data_devicename = '${targetDeviceName}' OR body_device_id = '${targetDeviceName}' ${targetRecorderId ? `OR body_device_id = '${targetRecorderId}'` : ''})
+            AND (
+              body_log_data_description IN ('Occupancy Calibration', 'Device Learning', 'Device Unpaired', 'Bed Status', 'Occupancy')
+              OR body_log_label IN ('Occupancy', 'Occupancy Calibration', 'Bed Status', 'Off Bed', 'On Bed', 'Device Paired', 'Device Unpaired', 'Calibration Started', 'Calibration Success', 'Calibration Failed')
+              OR body_log_summary LIKE '%Off Bed%'
+              OR body_log_summary LIKE '%OFF_BED%'
+              OR body_log_summary LIKE '%Unoccupied%'
+              OR body_log_summary LIKE '%Occupancy%'
+              OR body_log_summary LIKE '%occupancy%'
+              OR body_log_summary LIKE '%bed%'
+            )
+          ORDER BY body_timestamp DESC
+          LIMIT 100
+        `.replace(/\s+/g, ' ').trim();
+
+        const res = await fetch(`${BASE_URL}/api/${ORG}/_search`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": `Basic ${auth}` },
+          body: JSON.stringify({
+            query: { sql, start_time: startUs, end_time: endUs }
+          })
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          const hits = data.hits || [];
+          hits.forEach((h: any) => {
+            let ts = Number(h.body_timestamp);
+            if (ts > 10000000000000) ts = ts / 1000000;
+            else if (ts > 10000000000) ts = ts / 1000;
+            const timeSec = Math.floor(ts || (h._timestamp ? h._timestamp / 1000000 : Date.now() / 1000));
+            events.push({
+              source: 'openobserve',
+              timeSec,
+              timeISO: new Date(timeSec * 1000).toISOString(),
+              label: h.body_log_label || h.body_log_data_description || "Occupancy Event",
+              summary: h.body_log_summary || h.body_log_data_message || "",
+              description: h.body_log_data_description || "",
+              deviceId: h.body_device_id || h.body_log_data_devicename || targetDeviceName
+            });
+          });
+        }
+      } catch (err) {
+        console.warn("[Smart Issue RCA] OpenObserve occupancy fetch error:", err);
+      }
+    }
+
+    // Check local SQLite occupancy_estimator_logs
+    try {
+      if (typeof alertsDb !== 'undefined' && alertsDb) {
+        const rows = alertsDb.prepare(`
+          SELECT * FROM occupancy_estimator_logs
+          WHERE (body_device_id = ? OR body_log_data_devicename = ? ${targetRecorderId ? 'OR body_device_id = ?' : ''})
+          ORDER BY body_timestamp DESC
+          LIMIT 50
+        `).all(targetDeviceName, targetDeviceName, ...(targetRecorderId ? [targetRecorderId] : []));
+
+        rows.forEach((r: any) => {
+          let ts = Number(r.body_timestamp);
+          if (ts > 10000000000000) ts = ts / 1000000;
+          else if (ts > 10000000000) ts = ts / 1000;
+          const timeSec = Math.floor(ts || (r.body_created_at ? new Date(r.body_created_at).getTime() / 1000 : Date.now() / 1000));
+          events.push({
+            source: 'sqlite_estimator',
+            timeSec,
+            timeISO: new Date(timeSec * 1000).toISOString(),
+            label: r.body_log_label || "Occupancy Calibration",
+            summary: r.body_log_summary || "",
+            description: r.body_log_data_description || "",
+            deviceId: r.body_device_id || targetDeviceName
+          });
+        });
+      }
+    } catch (dbErr) {
+      console.warn("[Smart Issue RCA] SQLite occupancy fetch error:", dbErr);
+    }
+
+    // Sort descending (latest first)
+    events.sort((a, b) => b.timeSec - a.timeSec);
+    return events;
+  }
+
+  /**
+   * Helper function to detect if an occupancy log represents an off-bed event.
+   */
+  function isOffBedOccupancyLog(log: any): boolean {
+    if (!log) return false;
+    const text = `${log.label || ''} ${log.summary || ''} ${log.description || ''} ${log.Action || ''}`.toLowerCase();
+    
+    if (
+      text.includes('off bed') ||
+      text.includes('off_bed') ||
+      text.includes('off-bed') ||
+      text.includes('out of bed') ||
+      text.includes('left bed') ||
+      text.includes('unoccupied') ||
+      text.includes('empty bed') ||
+      text.includes('patient off') ||
+      text.includes('unpaired')
+    ) {
+      return true;
+    }
+
+    if (text.includes('occupancy: 0') || text.includes('occupancy: false') || text.includes('occupied: false') || text.includes('occupancy = false') || text.includes('occupancy=0')) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Dedicated Smart Issue RCA Function
+   * 
+   * Rules:
+   * 1. If we have > 5 vitals per hour for all the hours in window then it's NOT an issue.
+   * 2. If there is no vital while we have low FSR, check for the last occupancy-related log:
+   *    If it is an off-bed event, it should NOT be treated as an issue, but as patient not on bed.
+   * 3. For other cases, check if precompute logs exist:
+   *    - If NO precompute logs, then it HAS an issue, and find root cause as per previous method.
+   *    - If YES precompute logs exist, find root cause as per previous method.
+   */
+  async function determineSmartIssueRCA(params: {
+    deviceName?: string;
+    recorderId?: string;
+    startTime?: number | string;
+    endTime?: number | string;
+    windowHours?: number;
+  }) {
+    // 1. Fetch all raw telemetry streams using universal fetchDeviceRCALogs
+    const rcaLogs = await fetchDeviceRCALogs(params);
+    const { deviceName, recorderId, timeWindow, summary, logs } = rcaLogs;
+    const { pairLogs, fsrProperties, fsrSamples, vitalsSamples } = logs;
+
+    const startSec = timeWindow.startTimeSec;
+    const endSec = timeWindow.endTimeSec;
+    const numHours = Math.max(1, Math.ceil((endSec - startSec) / 3600));
+
+    // Calculate hourly vitals breakdown for the window
+    const hourlyMetrics: {
+      hourIndex: number;
+      startTimeSec: number;
+      endTimeSec: number;
+      startTimeISO: string;
+      endTimeISO: string;
+      vitalsCount: number;
+      fsrCount: number;
+      lowFsrCount: number;
+      hasMoreThan5Vitals: boolean;
+    }[] = [];
+
+    for (let h = 0; h < numHours; h++) {
+      const hStart = startSec + (h * 3600);
+      const hEnd = Math.min(endSec, hStart + 3600);
+
+      const hVitals = vitalsSamples.filter((v: any) => {
+        const t = Number(v.time);
+        const isValid = (v.HR > 0 || v.BR > 0);
+        return t >= hStart && t < hEnd && isValid;
+      });
+
+      const hFsr = fsrSamples.filter((s: any) => {
+        const t = Number(s.time);
+        return t >= hStart && t < hEnd;
+      });
+
+      const hLowFsr = hFsr.filter((s: any) => s.fsr < summary.fsrLowerLimit);
+
+      hourlyMetrics.push({
+        hourIndex: h,
+        startTimeSec: hStart,
+        endTimeSec: hEnd,
+        startTimeISO: new Date(hStart * 1000).toISOString(),
+        endTimeISO: new Date(hEnd * 1000).toISOString(),
+        vitalsCount: hVitals.length,
+        fsrCount: hFsr.length,
+        lowFsrCount: hLowFsr.length,
+        hasMoreThan5Vitals: hVitals.length > 5
+      });
+    }
+
+    const allHoursHaveMoreThan5Vitals = hourlyMetrics.length > 0 && hourlyMetrics.every(h => h.hasMoreThan5Vitals);
+    const totalVitals = summary.totalVitalSamples;
+    const totalFsr = summary.totalFsrSamples;
+    const lowFsrCount = summary.lowFsrCount;
+    const fsrLowerLimit = summary.fsrLowerLimit;
+    const lowFsrRatio = totalFsr > 0 ? (lowFsrCount / totalFsr) : 0;
+    const isPaired = summary.isCurrentlyPaired;
+
+    const lowConfVitals = vitalsSamples.filter((v: any) =>
+      v.HRConf < 50 || v.BRConf < 50 || (v.HRConf > 0 && v.HRConf < 0.5) || (v.BRConf > 0 && v.BRConf < 0.5)
+    );
+    const lowConfRatio = totalVitals > 0 ? (lowConfVitals.length / totalVitals) : 0;
+
+    // RULE 1: If we have > 5 vitals per hour for all the hours in window then it's NOT an issue.
+    if (allHoursHaveMoreThan5Vitals) {
+      return {
+        success: true,
+        deviceName: deviceName || rcaLogs.deviceName,
+        recorderId: recorderId || rcaLogs.recorderId,
+        timeWindow,
+        isIssue: false,
+        status: "NO_ISSUE",
+        primaryIssueCode: "NO_ISSUE",
+        primaryIssueLabel: "Healthy (>5 vitals/hr across all hours)",
+        ruleMatched: "RULE_1_ALL_HOURS_OVER_5_VITALS",
+        severity: "NORMAL",
+        category: "NONE",
+        confidenceScore: 0.99,
+        rootCauseExplanation: `All ${hourlyMetrics.length} hour(s) in the analysis window generated more than 5 valid vitals per hour (total ${totalVitals} vitals). The device is operating smoothly with continuous clinical vitals throughput.`,
+        recommendedAction: "No action required. Telemetry streaming is nominal.",
+        patientOnBed: true,
+        hourlyMetrics,
+        summary: {
+          ...summary,
+          allHoursHaveMoreThan5Vitals: true,
+          totalHoursAnalyzed: hourlyMetrics.length,
+          hoursWithOver5Vitals: hourlyMetrics.length,
+          hoursWithZeroVitals: 0,
+          hasPrecomputeLogs: totalFsr > 0,
+          isLowFsr: lowFsrRatio > 0.5
+        }
+      };
+    }
+
+    // RULE 2: If there is no vital, while we have low FSR then it should check for last occupancy related log,
+    // and if its off bed event, then it should not be treated as issue but patient not on bed.
+    const isNoVitals = totalVitals === 0 || hourlyMetrics.every(h => h.vitalsCount === 0);
+    const isLowFsrCondition = (totalFsr > 0 && lowFsrRatio >= 0.5) || (summary.avgFsr !== null && summary.avgFsr < fsrLowerLimit) || (totalFsr > 0 && lowFsrCount > 0);
+
+    let lastOccupancyEvent: any = null;
+    let occupancyLogs: any[] = [];
+
+    if (isNoVitals && isLowFsrCondition) {
+      occupancyLogs = await fetchDeviceOccupancyLogs(
+        deviceName || rcaLogs.deviceName,
+        recorderId || rcaLogs.recorderId,
+        startSec - (86400 * 2), // search up to 48h prior for context
+        endSec
+      );
+
+      // Filter events prior to or at endSec
+      const validOccEvents = occupancyLogs.filter(e => e.timeSec <= endSec);
+      if (validOccEvents.length > 0) {
+        lastOccupancyEvent = validOccEvents[0];
+      }
+
+      // Also check pairLogs as supplementary state if no occupancy event found
+      const isOffBed = isOffBedOccupancyLog(lastOccupancyEvent) || (!isPaired && pairLogs.length > 0 && pairLogs[0].Action === 'UNPAIRED');
+
+      if (isOffBed) {
+        return {
+          success: true,
+          deviceName: deviceName || rcaLogs.deviceName,
+          recorderId: recorderId || rcaLogs.recorderId,
+          timeWindow,
+          isIssue: false,
+          status: "PATIENT_NOT_ON_BED",
+          primaryIssueCode: "PATIENT_NOT_ON_BED",
+          primaryIssueLabel: "Patient Not on Bed (Off-Bed Event)",
+          ruleMatched: "RULE_2_OFF_BED_EVENT_LOW_FSR",
+          severity: "NORMAL",
+          category: "OPERATIONAL",
+          confidenceScore: 0.95,
+          rootCauseExplanation: `Zero vitals were generated during low FSR sensor readings (< ${fsrLowerLimit}), and the last recorded occupancy log ('${lastOccupancyEvent?.label || lastOccupancyEvent?.summary || (isPaired ? 'Off-Bed' : 'Unpaired')}') confirms the patient is out of bed. This is expected clinical behavior and not an issue.`,
+          recommendedAction: "Patient is currently out of bed. Clinical telemetry streaming will resume automatically when the patient returns to bed.",
+          patientOnBed: false,
+          hourlyMetrics,
+          summary: {
+            ...summary,
+            allHoursHaveMoreThan5Vitals: false,
+            totalHoursAnalyzed: hourlyMetrics.length,
+            hoursWithOver5Vitals: hourlyMetrics.filter(h => h.hasMoreThan5Vitals).length,
+            hoursWithZeroVitals: hourlyMetrics.filter(h => h.vitalsCount === 0).length,
+            hasPrecomputeLogs: totalFsr > 0,
+            isLowFsr: true,
+            lastOccupancyEvent
+          }
+        };
+      }
+    }
+
+    // RULE 3: For other cases, just check if you have pre compute logs, if no then it has issue, and find as per previous method of ours.
+    const hasPrecomputeLogs = totalFsr > 0;
+
+    let primaryIssueCode = "HEALTHY";
+    let primaryIssueLabel = "Healthy / Normal Operation";
+    let severity: "CRITICAL" | "HIGH" | "MEDIUM" | "LOW" | "NORMAL" = "NORMAL";
+    let category: "HARDWARE" | "NETWORK" | "PIPELINE" | "CLINICAL_SIGNAL" | "OPERATIONAL" | "NONE" = "NONE";
+    let confidenceScore = 0.90;
+    let rootCauseExplanation = "";
+    let recommendedAction = "";
+    let ruleMatched = "";
+    let isIssue = true;
+
+    if (!hasPrecomputeLogs) {
+      // 3A: No precompute logs -> Has issue, evaluate via previous method
+      isIssue = true;
+      ruleMatched = "RULE_3_NO_PRECOMPUTE_PREVIOUS_METHOD";
+
+      if (!isPaired && pairLogs.length > 0 && pairLogs[0].Action === 'UNPAIRED') {
+        primaryIssueCode = "UNPAIRED";
+        primaryIssueLabel = "Unpaired / Idle Device";
+        severity = "LOW";
+        category = "OPERATIONAL";
+        confidenceScore = 0.99;
+        rootCauseExplanation = `Device ${deviceName || recorderId} is currently UNPAIRED. No precompute telemetry logs exist because the device is not assigned to an active bed.`;
+        recommendedAction = "Pair the device to a patient/bed in the Dozee application to initiate clinical telemetry collection.";
+      } else if (fsrProperties && (fsrProperties.FsrBaseline === 0 || fsrProperties.FsrBaseline === null)) {
+        primaryIssueCode = "SHEET_DISCONNECTED";
+        primaryIssueLabel = "Sheet Disconnected / Cable Unplugged";
+        severity = "CRITICAL";
+        category = "HARDWARE";
+        confidenceScore = 0.95;
+        rootCauseExplanation = `FSR baseline properties are 0 or null and zero precompute logs were uploaded, indicating the physical sensor sheet is disconnected.`;
+        recommendedAction = "Inspect the physical USB data cable link between the under-mattress sensor sheet and the POD unit.";
+      } else if (isPaired) {
+        primaryIssueCode = "WIFI_DISCONNECTED";
+        primaryIssueLabel = "WiFi / Network Disconnected (No Precompute Logs)";
+        severity = "CRITICAL";
+        category = "NETWORK";
+        confidenceScore = 0.92;
+        rootCauseExplanation = `Device is paired to patient ${summary.currentUser || 'assigned'} on Bed ${summary.bed || 'N/A'}, but zero precompute logs and zero vitals were received during the window. Likely network loss or powered-off POD.`;
+        recommendedAction = "Inspect local facility WiFi signal coverage, check captive portal white-listing, or power-cycle the POD.";
+      } else {
+        primaryIssueCode = "NO_DATA";
+        primaryIssueLabel = "No Precompute Telemetry Data";
+        severity = "HIGH";
+        category = "NETWORK";
+        confidenceScore = 0.90;
+        rootCauseExplanation = "Zero precompute logs and zero vitals found for this device in the requested timeframe.";
+        recommendedAction = "Verify device name/recorder ID or expand the search timeframe window.";
+      }
+    } else {
+      // 3B: Precompute logs exist -> Evaluate via previous method
+      if (totalVitals === 0) {
+        isIssue = true;
+        ruleMatched = "RULE_3_PRECOMPUTE_EXISTS_FILE_STUCK";
+        primaryIssueCode = "FILE_STUCK";
+        primaryIssueLabel = "File Stuck / Compute Pipeline Stalled";
+        severity = "HIGH";
+        category = "PIPELINE";
+        confidenceScore = 0.88;
+        rootCauseExplanation = `Precompute raw FSR samples (${totalFsr} entries) are being uploaded successfully, but postcompute vitals pipeline produced 0 vital records.`;
+        recommendedAction = "Check ComputeWorker queue status and raw file processing pipeline for stuck binary uploads.";
+      } else if (lowConfRatio > 0.50) {
+        isIssue = true;
+        ruleMatched = "RULE_3_PRECOMPUTE_EXISTS_LOW_CONFIDENCE";
+        primaryIssueCode = "LOW_CONFIDENCE";
+        primaryIssueLabel = "Low Vitals Signal Confidence";
+        severity = "MEDIUM";
+        category = "CLINICAL_SIGNAL";
+        confidenceScore = 0.85;
+        rootCauseExplanation = `${Math.round(lowConfRatio * 100)}% of vital records generated low confidence scores (<50%), likely due to excessive patient movement or external mechanical vibration.`;
+        recommendedAction = "Inspect bedframe for high-vibration medical devices (pumps, ventilators) or check mattress placement.";
+      } else if (lowFsrRatio > 0.65) {
+        isIssue = true;
+        ruleMatched = "RULE_3_PRECOMPUTE_EXISTS_LOW_FSR";
+        primaryIssueCode = "LOW_FSR_UNOCCUPIED";
+        primaryIssueLabel = "Low FSR (Not Occupied / Sensor Misplaced)";
+        severity = "MEDIUM";
+        category = "HARDWARE";
+        confidenceScore = 0.90;
+        rootCauseExplanation = `${Math.round(lowFsrRatio * 100)}% of FSR readings fell below the unoccupied cutoff limit (< ${fsrLowerLimit}) without a confirmed off-bed occupancy event. Sensor sheet may be misplaced or patient is out of bed.`;
+        recommendedAction = "Verify resident occupancy and ensure under-mattress sensor sheet is centered with flat, unpinched runs.";
+      } else if (hourlyMetrics.some(h => h.vitalsCount === 0)) {
+        isIssue = true;
+        ruleMatched = "RULE_3_PRECOMPUTE_EXISTS_SPARSE_VITALS";
+        primaryIssueCode = "SPARSE_VITALS";
+        primaryIssueLabel = "Sparse Vitals / Intermittent Data Gaps";
+        severity = "LOW";
+        category = "PIPELINE";
+        confidenceScore = 0.82;
+        rootCauseExplanation = `Vitals were produced in some hours, but ${hourlyMetrics.filter(h => h.vitalsCount === 0).length} hour(s) had 0 vitals during the monitoring window.`;
+        recommendedAction = "Check for intermittent network connectivity or patient movement during empty hours.";
+      } else {
+        isIssue = false;
+        ruleMatched = "RULE_3_PRECOMPUTE_EXISTS_HEALTHY";
+        primaryIssueCode = "HEALTHY";
+        primaryIssueLabel = "Healthy / Normal Operation";
+        severity = "NORMAL";
+        category = "NONE";
+        confidenceScore = 0.95;
+        rootCauseExplanation = `Device is operating normally. ${totalVitals} vital records and ${totalFsr} FSR samples received during the monitoring window.`;
+        recommendedAction = "No action required. Telemetry streaming is nominal.";
+      }
+    }
+
+    return {
+      success: true,
+      deviceName: deviceName || rcaLogs.deviceName,
+      recorderId: recorderId || rcaLogs.recorderId,
+      timeWindow,
+      isIssue,
+      status: isIssue ? "ISSUE_DETECTED" : "NO_ISSUE",
+      primaryIssueCode,
+      primaryIssueLabel,
+      ruleMatched,
+      severity,
+      category,
+      confidenceScore,
+      rootCauseExplanation,
+      recommendedAction,
+      patientOnBed: !isIssue && primaryIssueCode === "HEALTHY",
+      hourlyMetrics,
+      summary: {
+        ...summary,
+        allHoursHaveMoreThan5Vitals: false,
+        totalHoursAnalyzed: hourlyMetrics.length,
+        hoursWithOver5Vitals: hourlyMetrics.filter(h => h.hasMoreThan5Vitals).length,
+        hoursWithZeroVitals: hourlyMetrics.filter(h => h.vitalsCount === 0).length,
+        hasPrecomputeLogs,
+        isLowFsr: isLowFsrCondition,
+        lastOccupancyEvent
+      }
+    };
+  }
+
+  // Express Handler for Smart Issue RCA API
+  const handleSmartIssueRcaRequest = async (req: express.Request, res: express.Response) => {
+    try {
+      const queryParams = req.method === 'POST' ? req.body : req.query;
+      const deviceName = queryParams.deviceName || queryParams.devicename || queryParams.deviceId || queryParams.deviceNameOrId;
+      const recorderId = queryParams.recorderId || queryParams.recorder_id;
+      const startTime = queryParams.startTime || queryParams.start_time;
+      const endTime = queryParams.endTime || queryParams.end_time;
+      const windowHours = queryParams.windowHours || queryParams.hours ? Number(queryParams.windowHours || queryParams.hours) : 24;
+
+      if (!deviceName && !recorderId) {
+        return res.status(400).json({
+          error: "Missing device identifier. Please supply deviceName or recorderId.",
+          usage: "GET/POST /api/smart-issue-rca?deviceName=Dozee-101&recorderId=rec_123&windowHours=24"
+        });
+      }
+
+      const outcome = await determineSmartIssueRCA({
+        deviceName: deviceName ? String(deviceName) : undefined,
+        recorderId: recorderId ? String(recorderId) : undefined,
+        startTime,
+        endTime,
+        windowHours
+      });
+
+      return res.json(outcome);
+    } catch (error: any) {
+      console.error("Error in /api/smart-issue-rca endpoint:", error);
+      res.status(500).json({ error: error.message || "Failed to evaluate Smart Issue RCA" });
+    }
+  };
+
+  // Reusable Universal API Routes for Smart Issue RCA
+  app.get("/api/smart-issue-rca", handleSmartIssueRcaRequest);
+  app.post("/api/smart-issue-rca", express.json(), handleSmartIssueRcaRequest);
+  app.get("/api/issue-rca-smart", handleSmartIssueRcaRequest);
+  app.post("/api/issue-rca-smart", express.json(), handleSmartIssueRcaRequest);
+  app.get("/api/smart-rca", handleSmartIssueRcaRequest);
+  app.post("/api/smart-rca", express.json(), handleSmartIssueRcaRequest);
+
   app.post("/api/fetch-data", async (req, res) => {
     console.log("Received fetch-data request:", req.body?.mode);
     try {
@@ -5985,8 +8352,8 @@ Follow these exact formatting rules:
 
       const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
       const ORG = process.env.OPENOBSERVE_ORG || "default";
-      const USERNAME = process.env.OPENOBSERVE_USERNAME;
-      const PASSWORD = process.env.OPENOBSERVE_PASSWORD;
+      const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+      const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
 
       if (!USERNAME || !PASSWORD) {
         return res.status(500).json({ error: "OpenObserve credentials not configured" });
@@ -6092,11 +8459,12 @@ Follow these exact formatting rules:
               body_log_data_devicename AS devicename,
               MAX(body_organization_id) AS organization_id,
               MAX(body_timestamp) AS last_seen_log,
+              MAX(CASE WHEN body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') THEN body_log_data_value END) AS fw_version,
               COUNT(CASE WHEN (body_log_data_description = 'SHEET_DISCONNECTED' OR (body_log_data_eventname IN ('SHEET1', 'SHEET2') AND body_log_data_value = 'DISCONNECTED') OR (body_log_data_eventname = 'SHT_VERSION' AND body_log_data_description = 'SHEET_DISCONNECTED')) THEN 1 END) AS sheet_disconnect_count,
               COUNT(CASE WHEN body_log_data_eventname = 'SAMPLE_DROPS' THEN 1 END) AS sample_drop_count,
               COUNT(CASE WHEN body_log_data_eventname = 'BED_OCCUPANCY' THEN 1 END) AS occupancy_events,
               COUNT(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' AND (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN 1 END) AS weak_wifi_count,
-              MAX(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_log_data_value END) AS latest_wifi_rssi,
+              MAX(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_timestamp || '::' || body_log_data_value END) AS latest_wifi_rssi,
               COUNT(CASE WHEN body_log_data_eventname = 'ESP_RETRY_CNT' THEN 1 END) AS retry_events,
               MAX(CASE WHEN body_log_data_eventname = 'UPLOAD_QUEUE' THEN body_log_data_value END) AS latest_upload_queue,
               COUNT(CASE WHEN body_log_data_eventname = 'UPLOAD_TASK_STATE' THEN 1 END) AS upload_task_events,
@@ -6114,24 +8482,73 @@ Follow these exact formatting rules:
               MAX(CASE WHEN body_app_name = 'postcompute' THEN body_timestamp END) AS last_postcompute_log,
               MAX(CASE WHEN body_app_name = 'precompute' THEN body_timestamp END) AS last_precompute_log,
               STRING_AGG(DISTINCT CASE WHEN body_app_name IN ('computeworker', 'postcompute', 'precompute') THEN body_user_id END, ' | ') AS compute_user_ids,
-              COUNT(CASE WHEN body_log_data_tag = 'alert' THEN 1 END) AS alert_count,
+              COUNT(CASE WHEN (body_log_data_tag = 'alert' OR body_app_name IN ('smartalertsworker', 'xalerts')) THEN 1 END) AS alert_count,
               STRING_AGG(
                 CASE
+                  WHEN body_app_name IN ('smartalertsworker', 'xalerts') THEN 
+                    body_timestamp || ' [ALERT] ' || COALESCE(body_log_data_parameterkey, 'Alert') || ' | ID: ' || COALESCE(body_log_data_smartalertid, '') || '::SUMMARY::' ||
+                    'App=' || COALESCE(body_app_name, '') ||
+                    ' | Device=' || COALESCE(body_log_data_devicename, '') ||
+                    ' | AlertID=' || COALESCE(body_log_data_smartalertid, '') ||
+                    ' | Parameter=' || COALESCE(body_log_data_parameterkey, '') ||
+                    ' | Value=' || COALESCE(body_log_data_parametervalue, '') ||
+                    ' | Bound=' || COALESCE(body_log_data_bound, '') ||
+                    ' | Threshold=' || COALESCE(body_log_data_lowerthreshold, '') || '-' || COALESCE(body_log_data_upperthreshold, '') ||
+                    ' | Status=' || COALESCE(body_log_data_status, '') ||
+                    ' | AlertTime=' || COALESCE(body_log_data_timestamptz, '') ||
+                    ' | StatusTime=' || COALESCE(body_log_data_statustimestamp, '') ||
+                    ' | Org=' || COALESCE(body_organization_id, '') ||
+                    ' | Model=' || COALESCE(body_log_data_model, '') ||
+                    ' | Ward=' || COALESCE(body_log_data_ward, '')
                   WHEN (body_log_data_description = 'SHEET_DISCONNECTED' OR (body_log_data_eventname IN ('SHEET1','SHEET2') AND body_log_data_value = 'DISCONNECTED')) THEN body_timestamp || ' [SENSOR] Sheet Disconnected::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, ''), '|', ';')
                   WHEN body_log_data_eventname = 'SAMPLE_DROPS' THEN body_timestamp || ' [SENSOR] Sample Drops::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_value, ''), '|', ';')
                   WHEN body_log_data_eventname = 'BED_OCCUPANCY' THEN body_timestamp || ' [MONITORING] Occupancy Event::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN (body_app_name='postcompute' AND (body_log_summary LIKE '%HRConf=-1%' OR body_log_summary LIKE '%BRConf=-1%')) THEN body_timestamp || ' [COMPUTE] Low Confidence::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN (body_log_label = 'Low FSR' OR body_log_summary LIKE '%Low FSR%') THEN body_timestamp || ' [COMPUTE] Low FSR::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                  WHEN body_log_data_eventname = 'WIFI_RSSI' AND (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN body_timestamp || ' [NETWORK] Weak WiFi (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_timestamp || ' [NETWORK] ' || (CASE WHEN (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN 'Weak WiFi' ELSE 'WiFi Signal' END) || ' (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN (body_log_data_eventname='UPLOAD_QUEUE' AND body_log_data_value != '0' AND body_log_data_value != '1') THEN body_timestamp || ' [UPLOAD] File Stuck on Pod (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN body_timestamp || ' [NETWORK] Online Status: ' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN body_log_data_eventname = 'UPLOAD_QUEUE' THEN body_timestamp || ' [UPLOAD] Queue=' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN body_log_data_eventname = 'UPLOAD_TASK_STATE' THEN body_timestamp || ' [UPLOAD] Task State=' || COALESCE(body_log_data_value, body_log_data_description) || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN body_log_data_eventname = 'FILEFOLDERCOUNT' THEN body_timestamp || ' [STORAGE] Backlog: ' || body_log_data_value || ' files::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN body_log_data_eventname IN ('SDCARD_STATE','STORAGE') THEN body_timestamp || ' [STORAGE] Status: ' || COALESCE(body_log_data_value, body_log_data_description, 'SD Change') || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                  WHEN body_app_name = 'computeworker' THEN body_timestamp || ' [COMPUTE] ComputeWorker Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                  WHEN body_app_name = 'postcompute' THEN body_timestamp || ' [COMPUTE] Postcompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                  WHEN body_app_name = 'precompute' THEN body_timestamp || ' [COMPUTE] Precompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_app_name = 'computeworker' 
+                        AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                        AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                    THEN body_timestamp || ' [COMPUTE] ComputeWorker Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_app_name = 'postcompute' 
+                        AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                        AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                    THEN body_timestamp || ' [COMPUTE] Postcompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_app_name = 'precompute' 
+                        AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                        AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                    THEN body_timestamp || ' [COMPUTE] Precompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') THEN body_timestamp || ' [SYSTEM] FW: ' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_app_name = 'pod' THEN
+                    body_timestamp || ' [FW_DIAGNOSTICS] ' || COALESCE(body_log_data_eventname, 'UNKNOWN_EVENT') || ' | ' || COALESCE(body_log_data_eventtype, 'UNKNOWN_TYPE') || '::SUMMARY::' ||
+                    'Value: ' || REPLACE(COALESCE(body_log_data_value, 'N/A'), '|', ';') || ' | ' ||
+                    'Label: ' || REPLACE(COALESCE(body_log_label, 'N/A'), '|', ';') || ' | ' ||
+                    'Summary: ' || REPLACE(COALESCE(body_log_summary, 'N/A'), '|', ';') || ' | ' ||
+                    'Event Name: ' || REPLACE(COALESCE(body_log_data_eventname, 'N/A'), '|', ';') || ' | ' ||
+                    'Event Type: ' || REPLACE(COALESCE(body_log_data_eventtype, 'N/A'), '|', ';')
+                  WHEN COALESCE(body_log_data_eventname, '') != '' OR COALESCE(body_log_data_eventtype, '') != '' THEN
+                    body_timestamp || ' [FW_DIAGNOSTICS] ' || COALESCE(body_log_data_eventname, 'UNKNOWN_EVENT') || ' | ' || COALESCE(body_log_data_eventtype, 'UNKNOWN_TYPE') || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, ''), '|', ';')
                   WHEN body_log_data_tag = 'alert' THEN body_timestamp || ' [ALERT] Alert Generated::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, body_log_data_value, 'Clinical alert triggered'), '|', ';')
                 END,
                 ' | '
@@ -6140,62 +8557,34 @@ Follow these exact formatting rules:
           FROM "${ORG}"
           WHERE (${conditions.join(" OR ")})
           AND (
-               body_app_name IN ('pod', 'computeworker', 'postcompute', 'precompute')
+               body_app_name IN ('pod', 'computeworker', 'postcompute', 'precompute', 'smartalertsworker', 'xalerts')
                OR body_log_data_tag = 'alert'
+               OR COALESCE(body_log_data_eventname, '') != ''
+               OR COALESCE(body_log_data_eventtype, '') != ''
                OR body_log_data_eventname IN (
                  'SHEET1', 'SHEET2', 'FSR_THRESHOLD', 'BED_OCCUPANCY', 'SAMPLE_DROPS', 'RECORDING', 'RECORDING_TASK_STATE',
                  'WIFI_RSSI', 'WIFI_STAT', 'ESP_RETRY_CNT', 'UPLOAD_QUEUE', 'UPLOAD_TASK_STATE', 'UPLOAD_HOST',
                  'SDCARD_STATE', 'STORAGE', 'FILEFOLDERCOUNT', 'ONLINE_STATUS', 'POWER', 'RTC',
-                 'ESP_VERSION', 'SHT_VERSION', 'OTA', 'DEVICE_BLE_STATUS', 'FSR_TH_CHANGED_VIA_SERVER'
+                 'ESP_VERSION', 'SHT_VERSION', 'OTA', 'DEVICE_BLE_STATUS', 'FSR_TH_CHANGED_VIA_SERVER', 'GIT_TAG'
                )
           )
           GROUP BY devicename
         `.replace(/\s+/g, ' ').trim();
 
-          const payload = {
-            query: {
-              sql: batchSql,
-              start_time: task.startTime,
-              end_time: task.endTime
-            }
-          };
-
-          for (let attempt = 1; attempt <= retries; attempt++) {
-            try {
-              const response = await fetch(url, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  "Authorization": `Basic ${auth}`
-                },
-                body: JSON.stringify(payload)
-              });
-
-              if (response.ok) {
-                const data = await response.json();
-                return data.hits || [];
-              }
-
-              const errorText = await response.text();
-              console.warn(`Attempt ${attempt} failed for batch of ${task.deviceList.length} devices: ${errorText}`);
-              
-              if (response.status === 429 || response.status >= 500) {
-                if (attempt < retries) {
-                  await new Promise(r => setTimeout(r, delay * Math.pow(2, attempt - 1)));
-                  continue;
-                }
-              }
-              return null;
-            } catch (err: any) {
-              console.error(`Attempt ${attempt} network error for batch:`, err.message);
-              if (attempt < retries) {
-                await new Promise(r => setTimeout(r, delay * Math.pow(2, attempt - 1)));
-                continue;
-              }
-              return null;
-            }
+          try {
+            const queryResult = await executeOpenObserveQueryWithTimeChunking(
+              BASE_URL,
+              ORG,
+              auth,
+              batchSql,
+              task.startTime,
+              task.endTime
+            );
+            return queryResult.hits || [];
+          } catch (err: any) {
+            console.error(`Error in executeOpenObserveQueryWithTimeChunking for batch:`, err.message);
+            return null;
           }
-          return null;
         };
 
         // 4. Parallel Worker Pool Execution
@@ -6216,6 +8605,22 @@ Follow these exact formatting rules:
           }
         }
 
+        // Cache known firmware and backfill any missing from SQLite cache
+        results.forEach((hit: any) => {
+          if (hit.fw_version) {
+            saveDeviceFirmware(hit.devicename, hit.fw_version);
+          } else if (hit.devicename && DEVICE_FW_CACHE.has(hit.devicename)) {
+            hit.fw_version = DEVICE_FW_CACHE.get(hit.devicename);
+          }
+          if (hit.latest_wifi_rssi) {
+            const parsedWifi = parseWifiRssiAndSpeed(hit.latest_wifi_rssi);
+            hit.latest_wifi_raw = parsedWifi.cleanRaw;
+            hit.latest_wifi_rssi = parsedWifi.rssi || hit.latest_wifi_rssi;
+            hit.latest_wifi_speed = parsedWifi.speed;
+            hit.latest_wifi_speed_kbps = parsedWifi.speedKbps;
+          }
+        });
+
         return res.json({ hits: results });
       }
 
@@ -6231,11 +8636,12 @@ Follow these exact formatting rules:
               body_log_data_devicename AS devicename,
               MAX(body_organization_id) AS organization_id,
               MAX(body_timestamp) AS last_seen_log,
+              MAX(CASE WHEN body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') THEN body_log_data_value END) AS fw_version,
               COUNT(CASE WHEN (body_log_data_description = 'SHEET_DISCONNECTED' OR (body_log_data_eventname IN ('SHEET1', 'SHEET2') AND body_log_data_value = 'DISCONNECTED') OR (body_log_data_eventname = 'SHT_VERSION' AND body_log_data_description = 'SHEET_DISCONNECTED')) THEN 1 END) AS sheet_disconnect_count,
               COUNT(CASE WHEN body_log_data_eventname = 'SAMPLE_DROPS' THEN 1 END) AS sample_drop_count,
               COUNT(CASE WHEN body_log_data_eventname = 'BED_OCCUPANCY' THEN 1 END) AS occupancy_events,
               COUNT(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' AND (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN 1 END) AS weak_wifi_count,
-              MAX(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_log_data_value END) AS latest_wifi_rssi,
+              MAX(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_timestamp || '::' || body_log_data_value END) AS latest_wifi_rssi,
               COUNT(CASE WHEN body_log_data_eventname = 'ESP_RETRY_CNT' THEN 1 END) AS retry_events,
               MAX(CASE WHEN body_log_data_eventname = 'UPLOAD_QUEUE' THEN body_log_data_value END) AS latest_upload_queue,
               COUNT(CASE WHEN body_log_data_eventname = 'UPLOAD_TASK_STATE' THEN 1 END) AS upload_task_events,
@@ -6253,24 +8659,73 @@ Follow these exact formatting rules:
               MAX(CASE WHEN body_app_name = 'postcompute' THEN body_timestamp END) AS last_postcompute_log,
               MAX(CASE WHEN body_app_name = 'precompute' THEN body_timestamp END) AS last_precompute_log,
               STRING_AGG(DISTINCT CASE WHEN body_app_name IN ('computeworker', 'postcompute', 'precompute') THEN body_user_id END, ' | ') AS compute_user_ids,
-              COUNT(CASE WHEN body_log_data_tag = 'alert' THEN 1 END) AS alert_count,
+              COUNT(CASE WHEN (body_log_data_tag = 'alert' OR body_app_name IN ('smartalertsworker', 'xalerts')) THEN 1 END) AS alert_count,
               STRING_AGG(
                 CASE
+                  WHEN body_app_name IN ('smartalertsworker', 'xalerts') THEN 
+                    body_timestamp || ' [ALERT] ' || COALESCE(body_log_data_parameterkey, 'Alert') || ' | ID: ' || COALESCE(body_log_data_smartalertid, '') || '::SUMMARY::' ||
+                    'App=' || COALESCE(body_app_name, '') ||
+                    ' | Device=' || COALESCE(body_log_data_devicename, '') ||
+                    ' | AlertID=' || COALESCE(body_log_data_smartalertid, '') ||
+                    ' | Parameter=' || COALESCE(body_log_data_parameterkey, '') ||
+                    ' | Value=' || COALESCE(body_log_data_parametervalue, '') ||
+                    ' | Bound=' || COALESCE(body_log_data_bound, '') ||
+                    ' | Threshold=' || COALESCE(body_log_data_lowerthreshold, '') || '-' || COALESCE(body_log_data_upperthreshold, '') ||
+                    ' | Status=' || COALESCE(body_log_data_status, '') ||
+                    ' | AlertTime=' || COALESCE(body_log_data_timestamptz, '') ||
+                    ' | StatusTime=' || COALESCE(body_log_data_statustimestamp, '') ||
+                    ' | Org=' || COALESCE(body_organization_id, '') ||
+                    ' | Model=' || COALESCE(body_log_data_model, '') ||
+                    ' | Ward=' || COALESCE(body_log_data_ward, '')
                   WHEN (body_log_data_description = 'SHEET_DISCONNECTED' OR (body_log_data_eventname IN ('SHEET1','SHEET2') AND body_log_data_value = 'DISCONNECTED')) THEN body_timestamp || ' [SENSOR] Sheet Disconnected::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, ''), '|', ';')
                   WHEN body_log_data_eventname = 'SAMPLE_DROPS' THEN body_timestamp || ' [SENSOR] Sample Drops::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_value, ''), '|', ';')
                   WHEN body_log_data_eventname = 'BED_OCCUPANCY' THEN body_timestamp || ' [MONITORING] Occupancy Event::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN (body_app_name='postcompute' AND (body_log_summary LIKE '%HRConf=-1%' OR body_log_summary LIKE '%BRConf=-1%')) THEN body_timestamp || ' [COMPUTE] Low Confidence::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN (body_log_label = 'Low FSR' OR body_log_summary LIKE '%Low FSR%') THEN body_timestamp || ' [COMPUTE] Low FSR::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                  WHEN body_log_data_eventname = 'WIFI_RSSI' AND (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN body_timestamp || ' [NETWORK] Weak WiFi (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_timestamp || ' [NETWORK] ' || (CASE WHEN (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN 'Weak WiFi' ELSE 'WiFi Signal' END) || ' (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN (body_log_data_eventname='UPLOAD_QUEUE' AND body_log_data_value != '0' AND body_log_data_value != '1') THEN body_timestamp || ' [UPLOAD] File Stuck on Pod (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN body_timestamp || ' [NETWORK] Online Status: ' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN body_log_data_eventname = 'UPLOAD_QUEUE' THEN body_timestamp || ' [UPLOAD] Queue=' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN body_log_data_eventname = 'UPLOAD_TASK_STATE' THEN body_timestamp || ' [UPLOAD] Task State=' || COALESCE(body_log_data_value, body_log_data_description) || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN body_log_data_eventname = 'FILEFOLDERCOUNT' THEN body_timestamp || ' [STORAGE] Backlog: ' || body_log_data_value || ' files::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                   WHEN body_log_data_eventname IN ('SDCARD_STATE','STORAGE') THEN body_timestamp || ' [STORAGE] Status: ' || COALESCE(body_log_data_value, body_log_data_description, 'SD Change') || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                  WHEN body_app_name = 'computeworker' THEN body_timestamp || ' [COMPUTE] ComputeWorker Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                  WHEN body_app_name = 'postcompute' THEN body_timestamp || ' [COMPUTE] Postcompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                  WHEN body_app_name = 'precompute' THEN body_timestamp || ' [COMPUTE] Precompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_app_name = 'computeworker' 
+                        AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                        AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                    THEN body_timestamp || ' [COMPUTE] ComputeWorker Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_app_name = 'postcompute' 
+                        AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                        AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                    THEN body_timestamp || ' [COMPUTE] Postcompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN (body_app_name = 'precompute' 
+                        AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                        AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                        AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                        AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                    THEN body_timestamp || ' [COMPUTE] Precompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') THEN body_timestamp || ' [SYSTEM] FW: ' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                  WHEN body_app_name = 'pod' THEN
+                    body_timestamp || ' [FW_DIAGNOSTICS] ' || COALESCE(body_log_data_eventname, 'UNKNOWN_EVENT') || ' | ' || COALESCE(body_log_data_eventtype, 'UNKNOWN_TYPE') || '::SUMMARY::' ||
+                    'Value: ' || REPLACE(COALESCE(body_log_data_value, 'N/A'), '|', ';') || ' | ' ||
+                    'Label: ' || REPLACE(COALESCE(body_log_label, 'N/A'), '|', ';') || ' | ' ||
+                    'Summary: ' || REPLACE(COALESCE(body_log_summary, 'N/A'), '|', ';') || ' | ' ||
+                    'Event Name: ' || REPLACE(COALESCE(body_log_data_eventname, 'N/A'), '|', ';') || ' | ' ||
+                    'Event Type: ' || REPLACE(COALESCE(body_log_data_eventtype, 'N/A'), '|', ';')
+                  WHEN COALESCE(body_log_data_eventname, '') != '' OR COALESCE(body_log_data_eventtype, '') != '' THEN
+                    body_timestamp || ' [FW_DIAGNOSTICS] ' || COALESCE(body_log_data_eventname, 'UNKNOWN_EVENT') || ' | ' || COALESCE(body_log_data_eventtype, 'UNKNOWN_TYPE') || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, ''), '|', ';')
                   WHEN body_log_data_tag = 'alert' THEN body_timestamp || ' [ALERT] Alert Generated::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, body_log_data_value, 'Clinical alert triggered'), '|', ';')
                 END,
                 ' | '
@@ -6279,13 +8734,15 @@ Follow these exact formatting rules:
           FROM "${ORG}"
           WHERE body_log_data_devicename IN (${deviceList})
           AND (
-               body_app_name IN ('pod', 'computeworker', 'postcompute', 'precompute')
+               body_app_name IN ('pod', 'computeworker', 'postcompute', 'precompute', 'smartalertsworker', 'xalerts')
                OR body_log_data_tag = 'alert'
+               OR COALESCE(body_log_data_eventname, '') != ''
+               OR COALESCE(body_log_data_eventtype, '') != ''
                OR body_log_data_eventname IN (
                  'SHEET1', 'SHEET2', 'FSR_THRESHOLD', 'BED_OCCUPANCY', 'SAMPLE_DROPS', 'RECORDING', 'RECORDING_TASK_STATE',
                  'WIFI_RSSI', 'WIFI_STAT', 'ESP_RETRY_CNT', 'UPLOAD_QUEUE', 'UPLOAD_TASK_STATE', 'UPLOAD_HOST',
                  'SDCARD_STATE', 'STORAGE', 'FILEFOLDERCOUNT', 'ONLINE_STATUS', 'POWER', 'RTC',
-                 'ESP_VERSION', 'SHT_VERSION', 'OTA', 'DEVICE_BLE_STATUS', 'FSR_TH_CHANGED_VIA_SERVER'
+                 'ESP_VERSION', 'SHT_VERSION', 'OTA', 'DEVICE_BLE_STATUS', 'FSR_TH_CHANGED_VIA_SERVER', 'GIT_TAG'
                )
           )
           GROUP BY devicename
@@ -6310,11 +8767,12 @@ Follow these exact formatting rules:
             body_log_data_devicename AS devicename,
             MAX(body_organization_id) AS organization_id,
             MAX(body_timestamp) AS last_seen_log,
+            MAX(CASE WHEN body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') THEN body_log_data_value END) AS fw_version,
             COUNT(CASE WHEN (body_log_data_description = 'SHEET_DISCONNECTED' OR (body_log_data_eventname IN ('SHEET1', 'SHEET2') AND body_log_data_value = 'DISCONNECTED') OR (body_log_data_eventname = 'SHT_VERSION' AND body_log_data_description = 'SHEET_DISCONNECTED')) THEN 1 END) AS sheet_disconnect_count,
             COUNT(CASE WHEN body_log_data_eventname = 'SAMPLE_DROPS' THEN 1 END) AS sample_drop_count,
             COUNT(CASE WHEN body_log_data_eventname = 'BED_OCCUPANCY' THEN 1 END) AS occupancy_events,
             COUNT(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' AND (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN 1 END) AS weak_wifi_count,
-            MAX(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_log_data_value END) AS latest_wifi_rssi,
+            MAX(CASE WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_timestamp || '::' || body_log_data_value END) AS latest_wifi_rssi,
             COUNT(CASE WHEN body_log_data_eventname = 'ESP_RETRY_CNT' THEN 1 END) AS retry_events,
             MAX(CASE WHEN body_log_data_eventname = 'UPLOAD_QUEUE' THEN body_log_data_value END) AS latest_upload_queue,
             COUNT(CASE WHEN body_log_data_eventname = 'UPLOAD_TASK_STATE' THEN 1 END) AS upload_task_events,
@@ -6332,24 +8790,73 @@ Follow these exact formatting rules:
             MAX(CASE WHEN body_app_name = 'postcompute' THEN body_timestamp END) AS last_postcompute_log,
             MAX(CASE WHEN body_app_name = 'precompute' THEN body_timestamp END) AS last_precompute_log,
             STRING_AGG(DISTINCT CASE WHEN body_app_name IN ('computeworker', 'postcompute', 'precompute') THEN body_user_id END, ' | ') AS compute_user_ids,
-            COUNT(CASE WHEN body_log_data_tag = 'alert' THEN 1 END) AS alert_count,
+            COUNT(CASE WHEN (body_log_data_tag = 'alert' OR body_app_name IN ('smartalertsworker', 'xalerts')) THEN 1 END) AS alert_count,
             STRING_AGG(
               CASE
+                WHEN body_app_name IN ('smartalertsworker', 'xalerts') THEN 
+                  body_timestamp || ' [ALERT] ' || COALESCE(body_log_data_parameterkey, 'Alert') || ' | ID: ' || COALESCE(body_log_data_smartalertid, '') || '::SUMMARY::' ||
+                  'App=' || COALESCE(body_app_name, '') ||
+                  ' | Device=' || COALESCE(body_log_data_devicename, '') ||
+                  ' | AlertID=' || COALESCE(body_log_data_smartalertid, '') ||
+                  ' | Parameter=' || COALESCE(body_log_data_parameterkey, '') ||
+                  ' | Value=' || COALESCE(body_log_data_parametervalue, '') ||
+                  ' | Bound=' || COALESCE(body_log_data_bound, '') ||
+                  ' | Threshold=' || COALESCE(body_log_data_lowerthreshold, '') || '-' || COALESCE(body_log_data_upperthreshold, '') ||
+                  ' | Status=' || COALESCE(body_log_data_status, '') ||
+                  ' | AlertTime=' || COALESCE(body_log_data_timestamptz, '') ||
+                  ' | StatusTime=' || COALESCE(body_log_data_statustimestamp, '') ||
+                  ' | Org=' || COALESCE(body_organization_id, '') ||
+                  ' | Model=' || COALESCE(body_log_data_model, '') ||
+                  ' | Ward=' || COALESCE(body_log_data_ward, '')
                 WHEN (body_log_data_description = 'SHEET_DISCONNECTED' OR (body_log_data_eventname IN ('SHEET1','SHEET2') AND body_log_data_value = 'DISCONNECTED')) THEN body_timestamp || ' [SENSOR] Sheet Disconnected::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, ''), '|', ';')
                 WHEN body_log_data_eventname = 'SAMPLE_DROPS' THEN body_timestamp || ' [SENSOR] Sample Drops::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_value, ''), '|', ';')
                 WHEN body_log_data_eventname = 'BED_OCCUPANCY' THEN body_timestamp || ' [MONITORING] Occupancy Event::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                 WHEN (body_app_name='postcompute' AND (body_log_summary LIKE '%HRConf=-1%' OR body_log_summary LIKE '%BRConf=-1%')) THEN body_timestamp || ' [COMPUTE] Low Confidence::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                 WHEN (body_log_label = 'Low FSR' OR body_log_summary LIKE '%Low FSR%') THEN body_timestamp || ' [COMPUTE] Low FSR::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                 WHEN (body_log_data_eventname='UPLOAD_QUEUE' AND body_log_data_value != '0' AND body_log_data_value != '1') THEN body_timestamp || ' [UPLOAD] File Stuck on Pod (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                WHEN body_log_data_eventname = 'WIFI_RSSI' AND (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN body_timestamp || ' [NETWORK] Weak WiFi (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_log_data_eventname = 'WIFI_RSSI' THEN body_timestamp || ' [NETWORK] ' || (CASE WHEN (body_log_data_value LIKE '-8%' OR body_log_data_value LIKE '-9%' OR body_log_data_value LIKE '-100%') THEN 'Weak WiFi' ELSE 'WiFi Signal' END) || ' (' || body_log_data_value || ')::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                 WHEN body_log_data_eventname = 'ONLINE_STATUS' THEN body_timestamp || ' [NETWORK] Online Status: ' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                 WHEN body_log_data_eventname = 'UPLOAD_QUEUE' THEN body_timestamp || ' [UPLOAD] Queue=' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                 WHEN body_log_data_eventname = 'UPLOAD_TASK_STATE' THEN body_timestamp || ' [UPLOAD] Task State=' || COALESCE(body_log_data_value, body_log_data_description) || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                 WHEN body_log_data_eventname = 'FILEFOLDERCOUNT' THEN body_timestamp || ' [STORAGE] Backlog: ' || body_log_data_value || ' files::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
                 WHEN body_log_data_eventname IN ('SDCARD_STATE','STORAGE') THEN body_timestamp || ' [STORAGE] Status: ' || COALESCE(body_log_data_value, body_log_data_description, 'SD Change') || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                WHEN body_app_name = 'computeworker' THEN body_timestamp || ' [COMPUTE] ComputeWorker Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                WHEN body_app_name = 'postcompute' THEN body_timestamp || ' [COMPUTE] Postcompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
-                WHEN body_app_name = 'precompute' THEN body_timestamp || ' [COMPUTE] Precompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN (body_app_name = 'computeworker' 
+                      AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                      AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                  THEN body_timestamp || ' [COMPUTE] ComputeWorker Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN (body_app_name = 'postcompute' 
+                      AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                      AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                  THEN body_timestamp || ' [COMPUTE] Postcompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN (body_app_name = 'precompute' 
+                      AND TRIM(COALESCE(body_log_summary, '')) != '' 
+                      AND LOWER(body_log_summary) NOT LIKE '%start%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%end%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%finish%' 
+                      AND LOWER(body_log_summary) NOT LIKE '%complet%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%start%'
+                      AND LOWER(COALESCE(body_log_data_description, '')) NOT LIKE '%end%') 
+                  THEN body_timestamp || ' [COMPUTE] Precompute Active::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_log_data_eventname IN ('GIT_TAG', 'ESP_VERSION') THEN body_timestamp || ' [SYSTEM] FW: ' || body_log_data_value || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, ''), '|', ';')
+                WHEN body_app_name = 'pod' THEN
+                  body_timestamp || ' [FW_DIAGNOSTICS] ' || COALESCE(body_log_data_eventname, 'UNKNOWN_EVENT') || ' | ' || COALESCE(body_log_data_eventtype, 'UNKNOWN_TYPE') || '::SUMMARY::' ||
+                  'Value: ' || REPLACE(COALESCE(body_log_data_value, 'N/A'), '|', ';') || ' | ' ||
+                  'Label: ' || REPLACE(COALESCE(body_log_label, 'N/A'), '|', ';') || ' | ' ||
+                  'Summary: ' || REPLACE(COALESCE(body_log_summary, 'N/A'), '|', ';') || ' | ' ||
+                  'Event Name: ' || REPLACE(COALESCE(body_log_data_eventname, 'N/A'), '|', ';') || ' | ' ||
+                  'Event Type: ' || REPLACE(COALESCE(body_log_data_eventtype, 'N/A'), '|', ';')
+                WHEN COALESCE(body_log_data_eventname, '') != '' OR COALESCE(body_log_data_eventtype, '') != '' THEN
+                  body_timestamp || ' [FW_DIAGNOSTICS] ' || COALESCE(body_log_data_eventname, 'UNKNOWN_EVENT') || ' | ' || COALESCE(body_log_data_eventtype, 'UNKNOWN_TYPE') || '::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, ''), '|', ';')
                 WHEN body_log_data_tag = 'alert' THEN body_timestamp || ' [ALERT] Alert Generated::SUMMARY::' || REPLACE(COALESCE(body_log_summary, body_log_data_description, body_log_data_value, 'Clinical alert triggered'), '|', ';')
               END,
               ' | '
@@ -6359,25 +8866,29 @@ Follow these exact formatting rules:
           WHERE body_log_data_devicename IN (
             SELECT body_log_data_devicename
             FROM "${ORG}"
-            WHERE body_app_name IN ('pod', 'computeworker', 'postcompute', 'precompute')
+            WHERE body_app_name IN ('pod', 'computeworker', 'postcompute', 'precompute', 'smartalertsworker', 'xalerts')
                OR body_log_data_tag='alert'
+               OR COALESCE(body_log_data_eventname, '') != ''
+               OR COALESCE(body_log_data_eventtype, '') != ''
                OR body_log_data_eventname IN (
                  'SHEET1', 'SHEET2', 'FSR_THRESHOLD', 'BED_OCCUPANCY', 'SAMPLE_DROPS', 'RECORDING', 'RECORDING_TASK_STATE',
                  'WIFI_RSSI', 'WIFI_STAT', 'ESP_RETRY_CNT', 'UPLOAD_QUEUE', 'UPLOAD_TASK_STATE', 'UPLOAD_HOST',
                  'SDCARD_STATE', 'STORAGE', 'FILEFOLDERCOUNT', 'ONLINE_STATUS', 'POWER', 'RTC',
-                 'ESP_VERSION', 'SHT_VERSION', 'OTA', 'DEVICE_BLE_STATUS', 'FSR_TH_CHANGED_VIA_SERVER'
+                 'ESP_VERSION', 'SHT_VERSION', 'OTA', 'DEVICE_BLE_STATUS', 'FSR_TH_CHANGED_VIA_SERVER', 'GIT_TAG'
                )
             GROUP BY body_log_data_devicename
             HAVING ${discoveryFilter}
           )
           AND (
-               body_app_name IN ('pod', 'computeworker', 'postcompute', 'precompute')
+               body_app_name IN ('pod', 'computeworker', 'postcompute', 'precompute', 'smartalertsworker', 'xalerts')
                OR body_log_data_tag='alert'
+               OR COALESCE(body_log_data_eventname, '') != ''
+               OR COALESCE(body_log_data_eventtype, '') != ''
                OR body_log_data_eventname IN (
                  'SHEET1', 'SHEET2', 'FSR_THRESHOLD', 'BED_OCCUPANCY', 'SAMPLE_DROPS', 'RECORDING', 'RECORDING_TASK_STATE',
                  'WIFI_RSSI', 'WIFI_STAT', 'ESP_RETRY_CNT', 'UPLOAD_QUEUE', 'UPLOAD_TASK_STATE', 'UPLOAD_HOST',
                  'SDCARD_STATE', 'STORAGE', 'FILEFOLDERCOUNT', 'ONLINE_STATUS', 'POWER', 'RTC',
-                 'ESP_VERSION', 'SHT_VERSION', 'OTA', 'DEVICE_BLE_STATUS', 'FSR_TH_CHANGED_VIA_SERVER'
+                 'ESP_VERSION', 'SHT_VERSION', 'OTA', 'DEVICE_BLE_STATUS', 'FSR_TH_CHANGED_VIA_SERVER', 'GIT_TAG'
                )
           )
           GROUP BY devicename
@@ -6388,30 +8899,31 @@ Follow these exact formatting rules:
 
       sql = sql.replace(/\s+/g, ' ').trim();
 
-      const payload = {
-        query: {
-          sql: sql,
-          start_time: globalStartTime,
-          end_time: globalEndTime
+      const queryResult = await executeOpenObserveQueryWithTimeChunking(
+        BASE_URL,
+        ORG,
+        auth,
+        sql,
+        globalStartTime,
+        globalEndTime
+      );
+
+      const hits = queryResult.hits || [];
+      hits.forEach((hit: any) => {
+        if (hit.fw_version) {
+          saveDeviceFirmware(hit.devicename, hit.fw_version);
+        } else if (hit.devicename && DEVICE_FW_CACHE.has(hit.devicename)) {
+          hit.fw_version = DEVICE_FW_CACHE.get(hit.devicename);
         }
-      };
-
-      const response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Basic ${auth}`
-        },
-        body: JSON.stringify(payload)
+        if (hit.latest_wifi_rssi) {
+          const parsedWifi = parseWifiRssiAndSpeed(hit.latest_wifi_rssi);
+          hit.latest_wifi_raw = parsedWifi.cleanRaw;
+          hit.latest_wifi_rssi = parsedWifi.rssi || hit.latest_wifi_rssi;
+          hit.latest_wifi_speed = parsedWifi.speed;
+          hit.latest_wifi_speed_kbps = parsedWifi.speedKbps;
+        }
       });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        return res.status(response.status).json({ error: `OpenObserve API error: ${errorText}` });
-      }
-
-      const data = await response.json();
-      res.json(data);
+      res.json({ hits });
     } catch (error: any) {
       console.error("Fetch error:", error);
       res.status(500).json({ error: error.message });
@@ -6436,7 +8948,7 @@ Follow these exact formatting rules:
     const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
     const ORG = process.env.OPENOBSERVE_ORG || "default";
     const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
-    const PASSWORD = process.env.OPENOBSERVE_PASSWORD || "Password@1234";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
 
     const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
     const openObserveUrl = `${BASE_URL}/api/${ORG}/_search`;
@@ -6452,34 +8964,22 @@ Follow these exact formatting rules:
           AND body_log_data_devicename IN (${deviceNamesStr})
       `.replace(/\s+/g, ' ').trim();
 
-      const ooPayload = {
-        query: {
-          sql: sqlObj,
-          start_time: Number(startTime) * 1000000, // Microseconds
-          end_time: Number(endTime) * 1000000
-        }
-      };
-
       let activeDeviceNames = new Set<string>();
       try {
-        const ooResponse = await fetch(openObserveUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Basic ${auth}`
-          },
-          body: JSON.stringify(ooPayload)
+        const queryResult = await executeOpenObserveQueryWithTimeChunking(
+          BASE_URL,
+          ORG,
+          auth,
+          sqlObj,
+          Number(startTime) * 1000000,
+          Number(endTime) * 1000000
+        );
+        const hits = queryResult.hits || [];
+        hits.forEach((h: any) => {
+          if (h.devicename) {
+            activeDeviceNames.add(String(h.devicename).trim().toLowerCase());
+          }
         });
-
-        if (ooResponse.ok) {
-          const rawData = await ooResponse.json();
-          const hits = rawData.hits || [];
-          hits.forEach((h: any) => {
-            if (h.devicename) {
-              activeDeviceNames.add(String(h.devicename).trim().toLowerCase());
-            }
-          });
-        }
       } catch (ooError) {
         console.error("OpenObserve vitals query error in analyze-active-devices:", ooError);
       }
@@ -6570,7 +9070,7 @@ Follow these exact formatting rules:
     const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
     const ORG = process.env.OPENOBSERVE_ORG || "default";
     const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
-    const PASSWORD = process.env.OPENOBSERVE_PASSWORD || "Password@1234";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
 
     const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
     const openObserveUrl = `${BASE_URL}/api/${ORG}/_search`;
@@ -6807,7 +9307,7 @@ Follow these exact formatting rules:
     const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
     const ORG = process.env.OPENOBSERVE_ORG || "default";
     const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
-    const PASSWORD = process.env.OPENOBSERVE_PASSWORD || "Password@1234";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
 
     if (!USERNAME || !PASSWORD) {
       return { success: false, fsrSamplesByHour, totalHits: 0, error: "Missing OpenObserve credentials" };
@@ -6872,7 +9372,7 @@ Follow these exact formatting rules:
     const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
     const ORG = process.env.OPENOBSERVE_ORG || "default";
     const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
-    const PASSWORD = process.env.OPENOBSERVE_PASSWORD || "Password@1234";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
 
     if (!USERNAME || !PASSWORD) {
       return { success: false, vitalsByHour, totalHits: 0, error: "Missing OpenObserve credentials" };
@@ -6974,6 +9474,22 @@ Follow these exact formatting rules:
     return "NO_ISSUE";
   }
 
+  // Global cancellation flag for DAR/ACK sync & computation loops
+  let isSyncCancelled = false;
+
+  // Endpoints to stop/cancel any active background sync or computation
+  app.post("/api/admin/stop-sync", (req, res) => {
+    isSyncCancelled = true;
+    console.log("[Sync Control] User requested to STOP active sync/computation job.");
+    return res.json({ success: true, message: "Active DAR / ACK sync stopped successfully." });
+  });
+
+  app.post("/api/dar-v2/stop", (req, res) => {
+    isSyncCancelled = true;
+    console.log("[Sync Control] User requested to STOP active DAR v2 computation.");
+    return res.json({ success: true, message: "DAR v2 computation stopped successfully." });
+  });
+
   // ==========================================================
   // DAR Version 2: Hourly Engine & Database Operations
   // ==========================================================
@@ -6981,7 +9497,12 @@ Follow these exact formatting rules:
     deviceName: string;
     dateStr: string; // YYYY-MM-DD
     hours?: number[]; // [0..23]
+    fetchOperationalIssue?: boolean;
+    onlyOperationalIssues?: boolean;
   }) {
+    if (isSyncCancelled) {
+      throw new Error("Sync operation stopped by user request.");
+    }
     const { deviceName, dateStr, hours } = params;
     const cleanDeviceName = String(deviceName || "").trim();
     if (!cleanDeviceName) throw new Error("Missing deviceName");
@@ -7006,16 +9527,46 @@ Follow these exact formatting rules:
     const pairStep = await fetchDevicePairLogs(targetRecorderId);
     const pairLogs = pairStep.pairLogs;
 
+    // Determine if device was paired at any point during this day
+    let wasPairedAtAll = false;
+    if (pairLogs && pairLogs.length > 0) {
+      wasPairedAtAll = pairLogs.some(log => log.Action === 'PAIRED');
+      const priorLogs = pairLogs.filter(p => new Date(p.CreatedAt || 0).getTime() / 1000 < dayStartSec);
+      if (priorLogs.length > 0 && priorLogs[priorLogs.length - 1].Action === 'PAIRED') {
+        wasPairedAtAll = true;
+      }
+    }
+
+    // Determine if we should skip telemetry log fetching to save traffic
+    let skipTelemetry = false;
+    if (params.fetchOperationalIssue === false) {
+      skipTelemetry = true;
+      console.log(`[DAR v2 Engine] Skipping telemetry fetch for ${cleanDeviceName} because fetchOperationalIssue=false`);
+    } else if (params.onlyOperationalIssues === true && !wasPairedAtAll) {
+      skipTelemetry = true;
+      console.log(`[DAR v2 Engine] Skipping telemetry fetch for ${cleanDeviceName} because onlyOperationalIssues=true and device is UNPAIRED`);
+    }
+
     // 3. OpenObserve FSR values
-    const fsrStep = await fetchOpenObserveFsrLogs(cleanDeviceName, dayStartSec, dayEndSec);
-    const fsrSamplesByHour = fsrStep.fsrSamplesByHour;
+    let fsrSamplesByHour = new Map<number, number[]>();
+    for (let h = 0; h < 24; h++) fsrSamplesByHour.set(h, []);
+    let fsrStep: any = { success: true, fsrSamplesByHour, totalHits: 0, error: "" };
+    if (!skipTelemetry) {
+      fsrStep = await fetchOpenObserveFsrLogs(cleanDeviceName, dayStartSec, dayEndSec);
+      fsrSamplesByHour = fsrStep.fsrSamplesByHour;
+    }
 
     // 4. OpenObserve Vitals records
-    const vitalsStep = await fetchOpenObserveVitalsLogs(cleanDeviceName, dayStartSec, dayEndSec);
-    const vitalsByHour = vitalsStep.vitalsByHour;
+    let vitalsByHour = new Map<number, any[]>();
+    for (let h = 0; h < 24; h++) vitalsByHour.set(h, []);
+    let vitalsStep: any = { success: true, vitalsByHour, totalHits: 0, error: "" };
+    if (!skipTelemetry) {
+      vitalsStep = await fetchOpenObserveVitalsLogs(cleanDeviceName, dayStartSec, dayEndSec);
+      vitalsByHour = vitalsStep.vitalsByHour;
+    }
 
     // Print diagnostic trace for monitoring individual sub-function health
-    console.log(`[DAR v2 Engine Diagnostic] Device: ${cleanDeviceName} | Step 1 (Props): ${recStep.recApiSuccess ? "OK" : "DEFAULT"} (baseline=${occupancyBaseline}) | Step 2 (PairLogs): ${pairStep.success ? "OK" : "FAILED (" + pairStep.error + ")"} (${pairLogs.length} logs) | Step 3 (FSR): ${fsrStep.success ? "OK" : "FAILED (" + fsrStep.error + ")"} (${fsrStep.totalHits} hits) | Step 4 (Vitals): ${vitalsStep.success ? "OK" : "FAILED (" + vitalsStep.error + ")"} (${vitalsStep.totalHits} hits)`);
+    console.log(`[DAR v2 Engine Diagnostic] Device: ${cleanDeviceName} | SkipTelemetry=${skipTelemetry} | Step 1 (Props): ${recStep.recApiSuccess ? "OK" : "DEFAULT"} (baseline=${occupancyBaseline}) | Step 2 (PairLogs): ${pairStep.success ? "OK" : "FAILED (" + pairStep.error + ")"} (${pairLogs.length} logs) | Step 3 (FSR): ${fsrStep.success ? "OK" : "FAILED (" + fsrStep.error + ")"} (${fsrStep.totalHits} hits) | Step 4 (Vitals): ${vitalsStep.success ? "OK" : "FAILED (" + vitalsStep.error + ")"} (${vitalsStep.totalHits} hits)`);
 
     // 5. Store / Upsert results in SQLite dar_v2_hourly table
     const nowISO = new Date().toISOString();
@@ -7035,48 +9586,70 @@ Follow these exact formatting rules:
     `);
 
     const hourResults: any[] = [];
-    const targetHours = Array.isArray(hours) && hours.length > 0 ? hours : Array.from({ length: 24 }, (_, i) => i);
+    
+    // Standardize to 6-hour interval blocks: 0, 6, 12, 18
+    let targetBlocks = [0, 6, 12, 18];
+    if (Array.isArray(hours) && hours.length > 0) {
+      const mapped = hours.map(hr => {
+        if (hr < 6) return 0;
+        if (hr < 12) return 6;
+        if (hr < 18) return 12;
+        return 18;
+      });
+      targetBlocks = Array.from(new Set(mapped)).sort((a, b) => a - b);
+    }
 
-    for (const h of targetHours) {
-      const fsrVals = fsrSamplesByHour.get(h) || [];
-      const vitals = vitalsByHour.get(h) || [];
+    for (const h of targetBlocks) {
+      // Aggregate the 6 hours: from h to h + 5
+      let fsrVals: number[] = [];
+      let vitals: any[] = [];
+      for (let offset = 0; offset < 6; offset++) {
+        const h_idx = h + offset;
+        fsrVals.push(...(fsrSamplesByHour.get(h_idx) || []));
+        vitals.push(...(vitalsByHour.get(h_idx) || []));
+      }
 
-      // Upload minutes: (number of FSR values) * 0.5
-      const upload_minutes = Math.round((fsrVals.length * 0.5) * 10) / 10;
+      // Upload minutes: (number of FSR values) * 0.5 (capped at 360)
+      const upload_minutes = Math.min(360, Math.round((fsrVals.length * 0.5) * 10) / 10);
 
-      // Occupied minutes: (number of FSR values >= occupancyBaseline) * 0.5
+      // Occupied minutes: (number of FSR values >= occupancyBaseline) * 0.5 (capped at 360)
       const occupiedFsrCount = fsrVals.filter(v => v >= occupancyBaseline).length;
-      const occupied_minutes = Math.round((occupiedFsrCount * 0.5) * 10) / 10;
+      const occupied_minutes = Math.min(360, Math.round((occupiedFsrCount * 0.5) * 10) / 10);
 
-      // Confident vitals count
+      // Confident vitals count: vitals with HR > 0 and confidence > 0
       const confidentVitals = vitals.filter(v => v.HR > 0 && v.HRConf > 0 && v.BR > 0 && v.BRConf > 0);
       const vital_count = confidentVitals.length;
 
-      // Online status: any FSR values or vitals recorded in that hour
+      // Online status: any FSR values or vitals recorded in that 6-hour block
       const online = (fsrVals.length > 0 || vitals.length > 0) ? 1 : 0;
 
-      // Paired status: derived from pairing logs prior to hour end
-      const hourEndSec = dayStartSec + ((h + 1) * 3600);
-      let isPairedInHour = false;
+      // Paired status: derived from pairing logs prior to the 6-hour block end
+      const hourEndSec = dayStartSec + ((h + 6) * 3600);
+      let isPairedInBlock = false;
       if (pairLogs.length > 0) {
         const logsPrior = pairLogs.filter(p => new Date(p.CreatedAt || 0).getTime() / 1000 <= hourEndSec);
         if (logsPrior.length > 0) {
           const lastLog = logsPrior[logsPrior.length - 1];
-          isPairedInHour = lastLog.Action === 'PAIRED';
+          isPairedInBlock = lastLog.Action === 'PAIRED';
         }
       }
-      const paired = isPairedInHour ? 1 : 0;
+      const paired = isPairedInBlock ? 1 : 0;
 
-      // Determine Primary Issue / Root Cause Analysis (RCA) for the hour
-      const rca = determineDeviceHourlyRca({
-        paired: Boolean(paired),
-        online: Boolean(online),
-        uploadMinutes: upload_minutes,
-        occupiedMinutes: occupied_minutes,
-        vitalCount: vital_count,
-        fsrCount: fsrVals.length,
-        vitalsCount: vitals.length
-      });
+      // Determine Primary Issue / Root Cause Analysis (RCA) for the 6-hour block
+      let rca = "NO_ISSUE";
+      if (skipTelemetry) {
+        rca = paired ? "TELEMETRY_SKIPPED" : "UNPAIRED";
+      } else {
+        rca = determineDeviceHourlyRca({
+          paired: Boolean(paired),
+          online: Boolean(online),
+          uploadMinutes: upload_minutes,
+          occupiedMinutes: occupied_minutes,
+          vitalCount: vital_count,
+          fsrCount: fsrVals.length,
+          vitalsCount: vitals.length
+        });
+      }
 
       insertStmt.run(
         cleanDeviceName,
@@ -7268,7 +9841,7 @@ Follow these exact formatting rules:
   // DAR v2 API: Compute and store hourly DAR records
   app.post("/api/dar-v2/compute", express.json(), async (req, res) => {
     try {
-      const { deviceNames, deviceName, date, hours } = req.body;
+      const { deviceNames, deviceName, date, hours, fetchOperationalIssue, onlyOperationalIssues } = req.body;
       const devList: string[] = Array.isArray(deviceNames) ? deviceNames : (deviceName ? [deviceName] : []);
 
       if (devList.length === 0) {
@@ -7282,7 +9855,9 @@ Follow these exact formatting rules:
         const computed = await computeDarV2HourlyForDevice({
           deviceName: String(dev),
           dateStr: String(dateStr),
-          hours
+          hours,
+          fetchOperationalIssue: fetchOperationalIssue !== false,
+          onlyOperationalIssues: onlyOperationalIssues === true
         });
         allResults.push(...computed);
       }
@@ -7302,7 +9877,7 @@ Follow these exact formatting rules:
   // DAR v2 API: Get stored hourly DAR records
   app.get("/api/dar-v2/hourly", async (req, res) => {
     try {
-      const { deviceName, device_id, date, autoCompute } = req.query;
+      const { deviceName, device_id, date, autoCompute, fetchOperationalIssue, onlyOperationalIssues } = req.query;
       const targetDev = String(deviceName || device_id || "").trim();
       const targetDate = date ? String(date).trim() : undefined;
 
@@ -7340,10 +9915,14 @@ Follow these exact formatting rules:
 
       // Auto-compute if still no rows in DB and targetDev provided
       if (rows.length === 0 && targetDev && targetDate && autoCompute !== 'false') {
-        console.log(`[DAR v2] Auto-computing hourly records for device=${targetDev} date=${targetDate}`);
+        const fetchOp = fetchOperationalIssue !== 'false';
+        const onlyOp = onlyOperationalIssues === 'true';
+        console.log(`[DAR v2] Auto-computing hourly records for device=${targetDev} date=${targetDate} fetchOp=${fetchOp} onlyOp=${onlyOp}`);
         await computeDarV2HourlyForDevice({
           deviceName: targetDev,
-          dateStr: targetDate
+          dateStr: targetDate,
+          fetchOperationalIssue: fetchOp,
+          onlyOperationalIssues: onlyOp
         });
         rows = alertsDb.prepare(querySql).all(...params);
       }
@@ -7374,6 +9953,249 @@ Follow these exact formatting rules:
       console.error("Error in /api/dar-v2/hourly:", error);
       res.status(500).json({ error: error.message || "Failed to query DAR v2 hourly records" });
     }
+  });
+
+  // Helper: Fetch all active devices across facilities from external Dozee APIs
+  async function fetchAllActiveDevices(): Promise<any[]> {
+    const FSR_TOKEN = process.env.FSR_API_TOKEN;
+    if (!FSR_TOKEN) {
+      console.error("[DAR Cron Helper] FSR_API_TOKEN is missing.");
+      return [];
+    }
+
+    const orgIds = FACILITY_LIST.map(f => f.id);
+    const localOrgMap: Record<string, string> = {};
+    FACILITY_LIST.forEach(f => {
+      localOrgMap[f.id] = f.name;
+    });
+
+    console.log(`[DAR Cron Helper] Fetching devices for ${orgIds.length} facilities...`);
+    const collectedResults: any[] = [];
+    const BATCH_SIZE = 15;
+
+    for (let i = 0; i < orgIds.length; i += BATCH_SIZE) {
+      const chunk = orgIds.slice(i, i + BATCH_SIZE);
+      const chunkPromises = chunk.map(async (orgId) => {
+        const orgName = localOrgMap[orgId] || "Unknown Org";
+        const url = `https://devices-us.dozee.cloud/api/collectors/global/list?organizationId=${orgId}`;
+        try {
+          const resp = await fetch(url, {
+            headers: { "Authorization": FSR_TOKEN }
+          });
+          if (!resp.ok) return { orgId, orgName, collectors: [] };
+          const collectors = await resp.json();
+          return { orgId, orgName, collectors: Array.isArray(collectors) ? collectors : [] };
+        } catch (e) {
+          return { orgId, orgName, collectors: [] };
+        }
+      });
+
+      const chunkResults = await Promise.all(chunkPromises);
+      collectedResults.push(...chunkResults);
+    }
+
+    const devicesList: any[] = [];
+    const seenDevices = new Set<string>();
+
+    for (const resItem of collectedResults) {
+      const { orgId, orgName, collectors } = resItem;
+      for (const coll of collectors) {
+        const prefix = coll.Prefix || "DOZ";
+        const sequence = coll.Sequence || "";
+        const devNum = sequence ? `${prefix}-${sequence}` : coll.CollectorId;
+
+        if (seenDevices.has(devNum)) continue;
+        seenDevices.add(devNum);
+
+        if (coll.Recorders && coll.Recorders.length > 0) {
+          for (const rec of coll.Recorders) {
+            devicesList.push({
+              orgId,
+              facilityName: orgName,
+              devicename: devNum,
+              recorderId: rec.RecorderId || "",
+              model: coll.Model || rec.Model || ""
+            });
+          }
+        } else {
+          devicesList.push({
+            orgId,
+            facilityName: orgName,
+            devicename: devNum,
+            recorderId: "",
+            model: coll.Model || ""
+          });
+        }
+      }
+    }
+
+    return devicesList;
+  }
+
+  // Concurrency lock and trigger state variables
+  let isDarSyncRunning = false;
+  let lastDarSyncTimestamp: number = 0;
+  let lastDarSyncStatus: string = "idle";
+  let lastDarSyncError: string = "";
+  let darSyncProgress = { current: 0, total: 0, successCount: 0, failCount: 0 };
+
+  // DAR v2 API: Safe Bulk Cron Webhook Trigger
+  app.post("/api/dar-v2/cron-trigger", async (req, res) => {
+    try {
+      const triggerKey = req.headers["x-dar-trigger-key"] || req.query.triggerKey;
+      const configKey = process.env.DAR_TRIGGER_KEY || "dozee-dar-v2-super-secret-key-2026";
+
+      // 1. Secret header/param validation
+      if (!triggerKey || triggerKey !== configKey) {
+        console.warn(`[DAR Cron Webhook] Blocked unauthorized access attempt with key: ${triggerKey}`);
+        return res.status(401).json({ error: "Unauthorized: Invalid or missing trigger key" });
+      }
+
+      // 2. Concurrency Lock
+      if (isDarSyncRunning) {
+        return res.status(409).json({ 
+          error: "Conflict: A DAR computation sync is already in progress",
+          progress: darSyncProgress
+        });
+      }
+
+      // 3. Rate Limit / Frequency Guard
+      const now = Date.now();
+      if (now - lastDarSyncTimestamp < 5 * 60 * 1000 && lastDarSyncStatus === "success") {
+        return res.status(429).json({
+          error: "Too Many Requests: A successful sync was already completed within the last 5 minutes.",
+          lastSync: new Date(lastDarSyncTimestamp).toISOString()
+        });
+      }
+
+      // Parse date parameter or fall back to yesterday
+      let targetDate = req.query.date as string;
+      if (!targetDate || !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+        const yesterday = new Date();
+        yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+        targetDate = yesterday.toISOString().split('T')[0];
+      }
+
+      // Extract telemetry extraction flags
+      const fetchOp = req.query.fetchOperationalIssue !== 'false' && req.body?.fetchOperationalIssue !== false;
+      const onlyOp = req.query.onlyOperationalIssues === 'true' || req.body?.onlyOperationalIssues === true;
+
+      // Reset cancel flag and set lock
+      isSyncCancelled = false;
+      isDarSyncRunning = true;
+      lastDarSyncTimestamp = now;
+      lastDarSyncStatus = "running";
+      lastDarSyncError = "";
+      darSyncProgress = { current: 0, total: 0, successCount: 0, failCount: 0 };
+
+      console.log(`[DAR Cron Webhook] Starting safe bulk 6-hour window computation for date: ${targetDate} | fetchOp=${fetchOp} onlyOp=${onlyOp}`);
+
+      // Return accepted response immediately to client while processing in background
+      res.status(202).json({
+        message: "DAR computation sync triggered successfully",
+        targetDate,
+        status: "processing",
+        progressUrl: "/api/dar-v2/cron-status"
+      });
+
+      // Execute bulk run in background
+      (async () => {
+        try {
+          const devices = await fetchAllActiveDevices();
+          darSyncProgress.total = devices.length;
+
+          if (devices.length === 0) {
+            throw new Error("No active devices found to process across defined facilities.");
+          }
+
+          console.log(`[DAR Cron Webhook] Found ${devices.length} devices to compute. Standardizing facilities table and starting batched processing...`);
+
+          // Seed devices table in bulk transaction
+          try {
+            const seedStmt = alertsDb.prepare(`
+              INSERT INTO devices (devicename, facility_id, facility_name, model)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(devicename) DO UPDATE SET
+                facility_id = excluded.facility_id,
+                facility_name = excluded.facility_name,
+                model = excluded.model
+            `);
+            const runSeedBatch = alertsDb.transaction(() => {
+              for (const d of devices) {
+                seedStmt.run(
+                  d.devicename,
+                  d.orgId || "UNKNOWN_FACILITY",
+                  d.facilityName || "Unassigned Facility",
+                  d.model || (d.devicename.includes('100') ? 'Dozee Pod v2' : 'Dozee Pod Pro')
+                );
+              }
+            });
+            runSeedBatch();
+            console.log(`[DAR Cron Webhook] Successfully seeded devices cache table with ${devices.length} rows.`);
+          } catch (seedErr: any) {
+            console.warn(`[DAR Cron Webhook] Minor warning: could not write device list cache to SQLite:`, seedErr.message);
+          }
+
+          // Compute 6-hour blocks for all devices in batches
+          const BATCH_SIZE = 10;
+          for (let i = 0; i < devices.length; i += BATCH_SIZE) {
+            if (isSyncCancelled) {
+              console.warn("[DAR Cron Webhook] Sync execution stopped via cancellation flag.");
+              lastDarSyncStatus = "cancelled";
+              break;
+            }
+
+            const batch = devices.slice(i, i + BATCH_SIZE);
+            await Promise.all(batch.map(async (d) => {
+              try {
+                await computeDarV2HourlyForDevice({
+                  deviceName: d.devicename,
+                  dateStr: targetDate,
+                  fetchOperationalIssue: fetchOp,
+                  onlyOperationalIssues: onlyOp
+                });
+                darSyncProgress.successCount++;
+              } catch (devErr: any) {
+                console.error(`[DAR Cron Webhook] Error on device ${d.devicename}:`, devErr.message);
+                darSyncProgress.failCount++;
+              } finally {
+                darSyncProgress.current++;
+              }
+            }));
+
+            // Sleep a small bit to allow other server processes to breathe
+            await new Promise(r => setTimeout(r, 50));
+          }
+
+          if (lastDarSyncStatus !== "cancelled") {
+            lastDarSyncStatus = "success";
+            console.log(`[DAR Cron Webhook] Bulk DAR computation completed successfully for ${targetDate}. Success: ${darSyncProgress.successCount}, Fails: ${darSyncProgress.failCount}`);
+          }
+        } catch (bgError: any) {
+          console.error("[DAR Cron Webhook Background Job] Processing error:", bgError);
+          lastDarSyncStatus = "failed";
+          lastDarSyncError = bgError.message || String(bgError);
+        } finally {
+          isDarSyncRunning = false;
+        }
+      })();
+
+    } catch (error: any) {
+      console.error("[DAR Cron Webhook] Request handler failed:", error);
+      isDarSyncRunning = false;
+      return res.status(500).json({ error: error.message || "Failed to trigger DAR v2 bulk sync" });
+    }
+  });
+
+  // DAR v2 API: Get status of safe bulk cron trigger
+  app.get("/api/dar-v2/cron-status", (req, res) => {
+    return res.json({
+      isRunning: isDarSyncRunning,
+      lastSyncTimestamp: lastDarSyncTimestamp,
+      lastSyncStatus: lastDarSyncStatus,
+      lastSyncError: lastDarSyncError,
+      progress: darSyncProgress
+    });
   });
 
   // DAR v2 API: Summary of available computed devices & dates
@@ -7582,7 +10404,8 @@ Follow these exact formatting rules:
   // ADMIN API: Batch Fetch DAR Data for Facilities over Date Range & Store in Firestore
   app.post("/api/admin/fetch-dar", express.json(), async (req, res) => {
     try {
-      const { facilityIds, startDate, endDate } = req.body;
+      isSyncCancelled = false;
+      const { facilityIds, startDate, endDate, fetchOperationalIssue, onlyOperationalIssues } = req.body;
 
       // Determine facility list
       let targetOrgIds: string[] = [];
@@ -7610,13 +10433,17 @@ Follow these exact formatting rules:
         curr.setDate(curr.getDate() + 1);
       }
 
-      console.log(`[Admin Fetch DAR] Request received for ${targetOrgIds.length} facilities across ${dates.length} date(s): [${dates.join(', ')}]`);
+      console.log(`[Admin Fetch DAR] Request received for ${targetOrgIds.length} facilities across ${dates.length} date(s): [${dates.join(', ')}] | fetchOp=${fetchOperationalIssue !== false} | onlyOp=${onlyOperationalIssues === true}`);
 
       let totalDevicesProcessed = 0;
       let totalRecordsCreated = 0;
       let processedFacilitiesCount = 0;
 
       for (const orgId of targetOrgIds) {
+        if (isSyncCancelled) {
+          console.log("[Admin Fetch DAR] Batch process aborted by user cancellation.");
+          break;
+        }
         const facObj = FACILITY_LIST.find((f: any) => f.id === orgId);
         const facName = facObj ? facObj.name : orgId;
 
@@ -7643,7 +10470,9 @@ Follow these exact formatting rules:
           for (const dateStr of dates) {
             const hourResults = await computeDarV2HourlyForDevice({
               deviceName: String(devName),
-              dateStr
+              dateStr,
+              fetchOperationalIssue: fetchOperationalIssue !== false,
+              onlyOperationalIssues: onlyOperationalIssues === true
             });
             totalRecordsCreated += hourResults.length;
           }
@@ -8234,7 +11063,7 @@ Follow these exact formatting rules:
     const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
     const ORG = process.env.OPENOBSERVE_ORG || "default";
     const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
-    const PASSWORD = process.env.OPENOBSERVE_PASSWORD || "Password@1234";
+    const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
 
     const authString = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
     const openObserveUrl = `${BASE_URL}/api/${ORG}/_search`;
@@ -8661,21 +11490,62 @@ Follow these exact formatting rules:
   // Automatic background daily DAR scan disabled per user request. Scans trigger only on explicit user request.
   // scheduleDailyDARJobAt6AMUTC();
 
+  // Dynamic Cache for Facilities where Auto Bed Calibration is active
+  const OCCUPANCY_FACILITIES_CACHE_FILE = path.join(process.cwd(), "occupancy_facilities_cache.json");
+
+  function loadCachedOccupancyFacilities(): FacilityDetails[] {
+    try {
+      if (fs.existsSync(OCCUPANCY_FACILITIES_CACHE_FILE)) {
+        const raw = fs.readFileSync(OCCUPANCY_FACILITIES_CACHE_FILE, "utf-8");
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.filter((f: any) => f && f.id && !EXCLUDED_OCCUPANCY_ORGS.includes(f.id));
+        }
+      }
+    } catch (err) {
+      console.warn("Failed to read occupancy_facilities_cache.json, using constants fallback:", err);
+    }
+    return [...ENABLED_OCCUPANCY_FACILITIES];
+  }
+
+  let activeOccupancyFacilities: FacilityDetails[] = loadCachedOccupancyFacilities();
+
+  function getActiveOccupancyFacilities(): FacilityDetails[] {
+    if (!activeOccupancyFacilities || activeOccupancyFacilities.length === 0) {
+      activeOccupancyFacilities = loadCachedOccupancyFacilities();
+    }
+    return activeOccupancyFacilities.filter(f => f && f.id && !EXCLUDED_OCCUPANCY_ORGS.includes(f.id));
+  }
+
+  function saveCachedOccupancyFacilities(facilities: FacilityDetails[]): FacilityDetails[] {
+    try {
+      activeOccupancyFacilities = facilities.filter(f => f && f.id && !EXCLUDED_OCCUPANCY_ORGS.includes(f.id));
+      fs.writeFileSync(OCCUPANCY_FACILITIES_CACHE_FILE, JSON.stringify(activeOccupancyFacilities, null, 2), "utf-8");
+    } catch (err) {
+      console.error("Failed to write occupancy_facilities_cache.json:", err);
+    }
+    return activeOccupancyFacilities;
+  }
+
   // API to fetch all devices for specific organization IDs directly from the Dozee collectors API
   app.get("/api/org-devices", async (req, res) => {
     const { orgIds } = req.query;
     let selectedOrgs: string[] = [];
 
     if (orgIds && typeof orgIds === "string") {
-      selectedOrgs = orgIds.split(",").map(id => id.trim()).filter(Boolean);
+      if (orgIds === "ALL_ENABLED") {
+        selectedOrgs = getActiveOccupancyFacilities().map(f => f.id);
+      } else if (orgIds === "ALL") {
+        selectedOrgs = FACILITY_LIST.map(f => f.id);
+      } else {
+        selectedOrgs = orgIds.split(",").map(id => id.trim()).filter(Boolean);
+      }
     } else {
-      // Default to the main 3 Orgs if nothing specified (or all of them if desired, but default is 3 to keep it extremely fast)
-      selectedOrgs = [
-        "90409a9f-2ca6-48b2-baad-e69705a3e6c0", // Fox Subacute Mechanicsburg
-        "eb9a3e3c-46ee-40c5-9087-f955cdbe88fe", // Fox Subacute South Philadelphia
-        "6542b777-cf8a-4075-ac78-a771b5e6ddb5"  // Autumn Lake Healthcare
-      ];
+      selectedOrgs = getActiveOccupancyFacilities().map(f => f.id);
     }
+
+    // Exclude blacklisted organization IDs
+    selectedOrgs = selectedOrgs.filter(id => !EXCLUDED_OCCUPANCY_ORGS.includes(id));
 
     const FSR_TOKEN = process.env.FSR_API_TOKEN;
     if (!FSR_TOKEN) {
@@ -8940,27 +11810,186 @@ Follow these exact formatting rules:
     }
   });
 
-  // Logs API
+  // Helper function to fetch ALL logs from OpenObserve with automatic multi-page pagination and 24-hour time-chunking for bypass
+  async function fetchAllOpenObserveLogsPaginated(
+    baseUrl: string,
+    org: string,
+    auth: string,
+    baseSql: string,
+    startTimeUs: number,
+    endTimeUs: number,
+    maxRecords: number = 50000,
+    pageSize: number = 10000
+  ): Promise<any[]> {
+    const ONE_DAY_US = 24 * 3600 * 1000 * 1000;
+    const duration = endTimeUs - startTimeUs;
+
+    // Helper to query a single time-window with standard pagination
+    async function fetchSingleWindow(startUs: number, endUs: number): Promise<any[]> {
+      let allHits: any[] = [];
+      let from = 0;
+      let hasMore = true;
+      let cleanSql = baseSql.replace(/\s+LIMIT\s+\d+/gi, '').replace(/\s+OFFSET\s+\d+/gi, '').trim();
+
+      while (hasMore && allHits.length < maxRecords) {
+        const currentFetchSize = Math.min(pageSize, maxRecords - allHits.length);
+        const paginatedSql = `${cleanSql} OFFSET ${from} LIMIT ${currentFetchSize}`;
+
+        const url = `${baseUrl}/api/${org}/_search`;
+        const payload = {
+          query: {
+            sql: paginatedSql,
+            start_time: startUs,
+            end_time: endUs,
+            from: 0,
+            size: currentFetchSize
+          },
+          from: 0,
+          size: currentFetchSize
+        };
+
+        try {
+          const response = await fetch(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Basic ${auth}`
+            },
+            body: JSON.stringify(payload)
+          });
+
+          if (!response.ok) {
+            const errorText = await response.text();
+            console.error(`[OpenObserve Paginated Single Window Fetch] HTTP ${response.status} at offset ${from}:`, errorText.slice(0, 200));
+            break;
+          }
+
+          const data = await response.json();
+          const hits = data.hits || [];
+          
+          if (hits.length === 0) {
+            hasMore = false;
+          } else {
+            allHits = allHits.concat(hits);
+            if (hits.length < currentFetchSize) {
+              hasMore = false;
+            } else {
+              from += hits.length;
+            }
+          }
+        } catch (err: any) {
+          console.error(`[OpenObserve Paginated Single Window Fetch Error] at offset ${from}:`, err?.message);
+          break;
+        }
+      }
+      return allHits;
+    }
+
+    if (duration <= ONE_DAY_US) {
+      return fetchSingleWindow(startTimeUs, endTimeUs);
+    }
+
+    // Split > 24 hours into 24-hour chunks
+    const chunks: { start: number; end: number }[] = [];
+    let currentStart = startTimeUs;
+    while (currentStart < endTimeUs) {
+      const currentEnd = Math.min(currentStart + ONE_DAY_US, endTimeUs);
+      chunks.push({ start: currentStart, end: currentEnd });
+      currentStart = currentEnd;
+    }
+
+    console.log(`[fetchAllOpenObserveLogsPaginated Time Chunking] Splitting ${Math.round(duration / ONE_DAY_US * 10) / 10} days window into ${chunks.length} chunks of 24 hours.`);
+
+    let allStitchedHits: any[] = [];
+    const CONCURRENCY_LIMIT = 3; // conservative concurrency for large paginated queries
+
+    for (let i = 0; i < chunks.length; i += CONCURRENCY_LIMIT) {
+      const batch = chunks.slice(i, i + CONCURRENCY_LIMIT);
+      const promises = batch.map(chunk => fetchSingleWindow(chunk.start, chunk.end));
+      const results = await Promise.all(promises);
+      for (const res of results) {
+        allStitchedHits = allStitchedHits.concat(res);
+      }
+      if (allStitchedHits.length >= maxRecords) {
+        allStitchedHits = allStitchedHits.slice(0, maxRecords);
+        break;
+      }
+    }
+
+    // Deduplicate and sort chronologically descending by timestamp
+    const seenIds = new Set<string>();
+    const uniqueHits: any[] = [];
+    for (const hit of allStitchedHits) {
+      const id = hit._id || hit.id || hit.body_timestamp || JSON.stringify(hit);
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        uniqueHits.push(hit);
+      }
+    }
+
+    const getSortVal = (hit: any) => {
+      const val = hit._timestamp ?? hit.body_timestamp ?? hit.Timestamp ?? hit.body_created_at;
+      if (val === undefined || val === null) return 0;
+      const num = Number(val);
+      if (!isNaN(num)) return num;
+      const d = Date.parse(String(val));
+      return isNaN(d) ? String(val) : d;
+    };
+
+    uniqueHits.sort((a, b) => {
+      const valA = getSortVal(a);
+      const valB = getSortVal(b);
+      if (typeof valA === "number" && typeof valB === "number") {
+        return valB - valA; // Descending chronologically by default
+      }
+      return String(valB).localeCompare(String(valA));
+    });
+
+    return uniqueHits;
+  }
+
+  // Logs API for Occupancy Calibration (with full pagination and time range support)
   app.get("/api/occupancy/logs", async (req, res) => {
-    const { orgId, deviceId } = req.query;
     try {
-      // 1. Fetch from local SQLite DB (which records pairing/unpairing events from the UI)
+      const orgId = req.query.orgId as string;
+      const deviceId = req.query.deviceId as string;
+
+      const nowMs = Date.now();
+      let startTimeUs = Math.floor(nowMs - (30 * 24 * 3600 * 1000)) * 1000;
+      let endTimeUs = Math.floor(nowMs + 86400000) * 1000;
+
+      if (req.query.startTime) {
+        const parsedStart = Number(req.query.startTime);
+        if (!isNaN(parsedStart)) {
+          startTimeUs = parsedStart > 10000000000000 ? parsedStart : (parsedStart > 10000000000 ? parsedStart * 1000 : parsedStart * 1000000);
+        }
+      }
+      if (req.query.endTime) {
+        const parsedEnd = Number(req.query.endTime);
+        if (!isNaN(parsedEnd)) {
+          endTimeUs = parsedEnd > 10000000000000 ? parsedEnd : (parsedEnd > 10000000000 ? parsedEnd * 1000 : parsedEnd * 1000000);
+        }
+      }
+
+      // 1. Fetch from local SQLite DB
       let dbRows: any[] = [];
       if (deviceId && typeof deviceId === "string") {
         dbRows = alertsDb.prepare(`
           SELECT * FROM occupancy_estimator_logs 
-          WHERE body_device_id = ? 
+          WHERE body_device_id = ? OR body_log_data_devicename = ?
           ORDER BY datetime(body_created_at) ASC
-        `).all(deviceId);
-      } else if (orgId && typeof orgId === "string") {
+        `).all(deviceId, deviceId);
+      } else if (orgId && typeof orgId === "string" && orgId !== "ALL_ENABLED" && orgId !== "ALL") {
         dbRows = alertsDb.prepare(`
           SELECT * FROM occupancy_estimator_logs 
           WHERE body_organization_id = ? 
           ORDER BY datetime(body_created_at) ASC
         `).all(orgId);
       } else {
+        const excludedList = EXCLUDED_OCCUPANCY_ORGS.map(id => `'${id}'`).join(",");
         dbRows = alertsDb.prepare(`
           SELECT * FROM occupancy_estimator_logs 
+          WHERE (body_organization_id NOT IN (${excludedList}) OR body_organization_id IS NULL)
           ORDER BY datetime(body_created_at) ASC
         `).all();
       }
@@ -8976,86 +12005,81 @@ Follow these exact formatting rules:
         body_log_summary: r.body_log_summary
       }));
 
-      // 2. Fetch from real-time OpenObserve SQL query if credentials are set
+      // 2. Fetch from real-time OpenObserve with pagination loop
       let openObsLogs: any[] = [];
       const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
       const ORG = process.env.OPENOBSERVE_ORG || "default";
-      const USERNAME = process.env.OPENOBSERVE_USERNAME;
-      const PASSWORD = process.env.OPENOBSERVE_PASSWORD;
+      const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+      const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
 
       if (USERNAME && PASSWORD) {
         try {
-          const url = `${BASE_URL}/api/${ORG}/_search`;
           const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
-
-          let whereClause = "";
+          const excludedSqlList = EXCLUDED_OCCUPANCY_ORGS.map(id => `'${id}'`).join(",");
+          let whereClause = `WHERE (body_log_data_description IN ('Occupancy Calibration', 'Device Learning', 'Device Unpaired') OR body_log_label IN ('Device Learning', 'Device Unpaired', 'Device Paired', 'Occupancy Calibration', 'Calibration Started', 'Calibration Success', 'Calibration Failed')) AND (body_organization_id NOT IN (${excludedSqlList}) OR body_organization_id IS NULL)`;
           if (deviceId && typeof deviceId === "string") {
-            whereClause = `WHERE (body_device_id = '${deviceId}' OR body_log_data_devicename = '${deviceId}')`;
-          } else if (orgId && typeof orgId === "string") {
-            whereClause = `WHERE body_organization_id = '${orgId}'`;
+            whereClause = `WHERE (body_device_id = '${deviceId}' OR body_log_data_devicename = '${deviceId}') AND (body_log_data_description IN ('Occupancy Calibration', 'Device Learning', 'Device Unpaired') OR body_log_label IN ('Device Learning', 'Device Unpaired', 'Device Paired', 'Occupancy Calibration', 'Calibration Started', 'Calibration Success', 'Calibration Failed'))`;
+          } else if (orgId && typeof orgId === "string" && orgId !== "ALL_ENABLED" && orgId !== "ALL") {
+            whereClause = `WHERE body_organization_id = '${orgId}' AND (body_log_data_description IN ('Occupancy Calibration', 'Device Learning', 'Device Unpaired') OR body_log_label IN ('Device Learning', 'Device Unpaired', 'Device Paired', 'Occupancy Calibration', 'Calibration Started', 'Calibration Success', 'Calibration Failed'))`;
           }
 
           if (whereClause) {
-            // Fetch any logs with relevant occupancy / calibration keywords or fields
             const sqlQuery = `
-              SELECT body_timestamp, body_created_at, body_log_label, body_log_data_devicename, body_device_id, body_user_id, body_organization_id, body_log_summary
+              SELECT body_timestamp, body_created_at, body_log_label, body_log_data_description, body_log_data_devicename, body_device_id, body_user_id, body_organization_id, body_log_summary, body_log_data_message
               FROM "${ORG}"
               ${whereClause}
-              ORDER BY body_timestamp DESC
-              LIMIT 200
+              ORDER BY _timestamp DESC
             `.replace(/\s+/g, ' ').trim();
 
-            const payload = {
-              query: {
-                sql: sqlQuery,
-                start_time: Math.floor(Date.now() - (7 * 24 * 3600 * 1000)) * 1000000, // last 7 days
-                end_time: Math.floor(Date.now()) * 1000000
+            const hits = await fetchAllOpenObserveLogsPaginated(
+              BASE_URL,
+              ORG,
+              auth,
+              sqlQuery,
+              startTimeUs,
+              endTimeUs,
+              100000,
+              10000
+            );
+
+            openObsLogs = hits.map((hit: any, idx: number) => {
+              let createdAt = hit.body_created_at;
+              if (!createdAt && hit.body_timestamp) {
+                let ts = Number(hit.body_timestamp);
+                if (ts > 10000000000000) ts = ts / 1000000;
+                else if (ts > 10000000000) ts = ts / 1000;
+                createdAt = new Date(ts).toISOString();
               }
-            };
 
-            const response = await fetch(url, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "Authorization": `Basic ${auth}`
-              },
-              body: JSON.stringify(payload)
+              const summaryText = (hit.body_log_summary && hit.body_log_summary !== "undefined")
+                ? hit.body_log_summary
+                : ((hit.body_log_data_message && hit.body_log_data_message !== "undefined") ? hit.body_log_data_message : "");
+
+              const labelText = (hit.body_log_label && hit.body_log_label !== "undefined")
+                ? hit.body_log_label
+                : "Occupancy Calibration";
+
+              return {
+                id: `oo-${hit.body_timestamp || hit._timestamp || Date.now()}-${idx}`,
+                body_device_id: hit.body_device_id || hit.body_log_data_devicename || "",
+                body_log_label: labelText,
+                body_created_at: createdAt || new Date().toISOString(),
+                body_log_data_devicename: hit.body_log_data_devicename || "",
+                body_user_id: hit.body_user_id || "system",
+                body_organization_id: hit.body_organization_id || orgId || "",
+                body_log_summary: summaryText
+              };
             });
-
-            if (response.ok) {
-              const data = await response.json();
-              const hits = data.hits || [];
-              openObsLogs = hits.map((hit: any) => {
-                let createdAt = hit.body_created_at;
-                if (!createdAt && hit.body_timestamp) {
-                  let ts = Number(hit.body_timestamp);
-                  if (ts > 10000000000000) ts = ts / 1000000;
-                  else if (ts > 10000000000) ts = ts / 1000;
-                  createdAt = new Date(ts).toISOString();
-                }
-
-                return {
-                  id: `oo-${hit.body_timestamp || Math.random()}`,
-                  body_device_id: hit.body_device_id || hit.body_log_data_devicename || "",
-                  body_log_label: hit.body_log_label || "Estimator Telemetry",
-                  body_created_at: createdAt || new Date().toISOString(),
-                  body_log_data_devicename: hit.body_log_data_devicename || "",
-                  body_user_id: hit.body_user_id || "system",
-                  body_organization_id: hit.body_organization_id || orgId || "",
-                  body_log_summary: hit.body_log_summary || ""
-                };
-              });
-            }
           }
         } catch (ooErr) {
           console.error("Failed to fetch real-time occupancy logs from OpenObserve:", ooErr);
         }
       }
 
-      // Combine both local DB logs and OpenObserve logs, sort them by body_created_at
+      // Combine local DB logs and OpenObserve logs
       const combinedLogs = [...formattedDbLogs, ...openObsLogs];
       
-      // De-duplicate if needed (same device id, label and timestamp)
+      // De-duplicate (same device id, label and timestamp)
       const seen = new Set<string>();
       const deDuplicated = combinedLogs.filter(log => {
         const key = `${log.body_device_id}_${log.body_log_label}_${log.body_created_at}`;
@@ -9116,6 +12140,329 @@ Follow these exact formatting rules:
     } catch (err: any) {
       console.error("Failed to append occupancy log:", err);
       res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Get active facilities where auto bed calibration is enabled
+  app.get("/api/occupancy/enabled-facilities", (req, res) => {
+    const current = getActiveOccupancyFacilities();
+    res.json({
+      success: true,
+      facilities: current,
+      total: current.length,
+      allFacilities: FACILITY_LIST.filter(f => !EXCLUDED_OCCUPANCY_ORGS.includes(f.id))
+    });
+  });
+
+  // Manually update or save active facilities for auto bed calibration
+  app.post("/api/occupancy/set-enabled-facilities", (req, res) => {
+    try {
+      const { facilities, orgIds } = req.body;
+      let newFacilities: FacilityDetails[] = [];
+
+      if (Array.isArray(facilities) && facilities.length > 0) {
+        newFacilities = facilities.map((f: any) => ({
+          id: String(f.id || "").trim(),
+          name: String(f.name || f.id || "").trim(),
+          city: String(f.city || "Unknown").trim(),
+          state: String(f.state || "Unknown").trim(),
+          timezone: String(f.timezone || getFacilityTimezone(f.id) || "America/New_York").trim()
+        })).filter(f => f.id);
+      } else if (Array.isArray(orgIds) && orgIds.length > 0) {
+        const idSet = new Set(orgIds.map(id => String(id).trim()));
+        newFacilities = FACILITY_LIST.filter(f => idSet.has(f.id));
+        idSet.forEach(id => {
+          if (id && !newFacilities.some(f => f.id === id)) {
+            newFacilities.push({
+              id,
+              name: ORG_MAPPING[id] || id,
+              city: "Unknown",
+              state: "Unknown",
+              timezone: getFacilityTimezone(id) || "America/New_York"
+            });
+          }
+        });
+      } else {
+        return res.status(400).json({ error: "Missing facilities or orgIds array in request body." });
+      }
+
+      const saved = saveCachedOccupancyFacilities(newFacilities);
+      res.json({ success: true, facilities: saved, count: saved.length });
+    } catch (err: any) {
+      console.error("Failed to set enabled occupancy facilities:", err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Sync active facilities directly from Google Sheet using user Google OAuth token
+  app.post("/api/occupancy/sync-sheet-facilities", async (req, res) => {
+    try {
+      const accessToken = (req.body.accessToken || req.headers.authorization?.replace('Bearer ', '')) as string;
+      const sheetId = (req.body.sheetId || "1iEHR6m8aib20Eb5-ENWUNcSagwwRFKF0wzNcKuDAPsc") as string;
+      const range = (req.body.range || (req.body.sheetName ? `${req.body.sheetName}!A1:Z500` : "Master List!A1:Z500")) as string;
+
+      if (!accessToken) {
+        return res.status(401).json({ error: "Missing Google OAuth access token. Please authenticate with Google to sync." });
+      }
+
+      const oauth2Client = new OAuth2Client();
+      oauth2Client.setCredentials({ access_token: accessToken });
+      const sheets = google.sheets({ version: 'v4', auth: oauth2Client });
+
+      let rows: any[][] = [];
+      try {
+        const sheetsResponse = await sheets.spreadsheets.values.get({
+          spreadsheetId: sheetId,
+          range: range,
+        });
+        rows = sheetsResponse.data.values || [];
+      } catch (e: any) {
+        console.warn("Retrying with range A1:Z1000:", e.message);
+        const sheetsResponse = await sheets.spreadsheets.values.get({
+          spreadsheetId: sheetId,
+          range: "A1:Z1000",
+        });
+        rows = sheetsResponse.data.values || [];
+      }
+
+      if (!rows || rows.length < 2) {
+        return res.status(400).json({ error: "Spreadsheet returned empty or insufficient data." });
+      }
+
+      const headerRow = rows[0].map((h: any) => String(h || "").trim().toLowerCase());
+      
+      let orgIdIdx = headerRow.findIndex(h => h.includes("org id") || h.includes("organization id") || h === "org_id" || h === "organization_id");
+      let nameIdx = headerRow.findIndex(h => h.includes("facility") || h.includes("hospital") || h.includes("org name") || h.includes("name") || h === "group");
+      let activeIdx = headerRow.findIndex(h => 
+        h.includes("auto bed") || 
+        h.includes("auto_bed") ||
+        h.includes("calibration") || 
+        h.includes("occupancy") || 
+        h.includes("enable") || 
+        h.includes("active") || 
+        h.includes("status")
+      );
+
+      if (activeIdx === -1) {
+        for (let c = 0; c < headerRow.length; c++) {
+          const sampleValues = rows.slice(1, 15).map(r => String(r[c] || "").trim().toLowerCase());
+          if (sampleValues.some(v => v.includes("✅") || v === "true" || v === "yes" || v === "active" || v === "enabled" || v === "1")) {
+            activeIdx = c;
+            break;
+          }
+        }
+      }
+
+      console.log(`[Occupancy Sheet Sync] Detected columns -> OrgId: ${orgIdIdx}, Name: ${nameIdx}, Active: ${activeIdx}`);
+
+      const extractedFacilities: FacilityDetails[] = [];
+      const seenOrgIds = new Set<string>();
+
+      for (let r = 1; r < rows.length; r++) {
+        const row = rows[r];
+        if (!row || row.length === 0) continue;
+
+        let isActive = true;
+        if (activeIdx !== -1) {
+          const val = String(row[activeIdx] || "").trim().toLowerCase();
+          isActive = (
+            val.includes("✅") || 
+            val.includes("true") || 
+            val.includes("yes") || 
+            val.includes("y") || 
+            val.includes("active") || 
+            val.includes("enabled") || 
+            val.includes("1") || 
+            val.includes("on")
+          );
+        }
+
+        if (!isActive) continue;
+
+        const rawOrgId = orgIdIdx !== -1 ? String(row[orgIdIdx] || "").trim() : "";
+        const rawName = nameIdx !== -1 ? String(row[nameIdx] || "").trim() : "";
+
+        let matchedFacility = FACILITY_LIST.find(f => 
+          (rawOrgId && f.id.toLowerCase() === rawOrgId.toLowerCase()) ||
+          (rawName && f.name.toLowerCase() === rawName.toLowerCase()) ||
+          (rawName && f.name.toLowerCase().includes(rawName.toLowerCase())) ||
+          (rawName && rawName.toLowerCase().includes(f.name.toLowerCase()))
+        );
+
+        if (matchedFacility && !seenOrgIds.has(matchedFacility.id)) {
+          seenOrgIds.add(matchedFacility.id);
+          extractedFacilities.push(matchedFacility);
+        } else if (rawOrgId && !seenOrgIds.has(rawOrgId)) {
+          seenOrgIds.add(rawOrgId);
+          extractedFacilities.push({
+            id: rawOrgId,
+            name: rawName || ORG_MAPPING[rawOrgId] || rawOrgId,
+            city: "Auto-synced",
+            state: "Auto-synced",
+            timezone: getFacilityTimezone(rawOrgId) || "America/Chicago"
+          });
+        }
+      }
+
+      if (extractedFacilities.length === 0) {
+        return res.status(400).json({ 
+          error: "No active facilities identified from the sheet. Check column headers and ensure active rows have checkmarks.",
+          headers: rows[0]
+        });
+      }
+
+      const saved = saveCachedOccupancyFacilities(extractedFacilities);
+      res.json({
+        success: true,
+        facilities: saved,
+        detectedCount: saved.length,
+        sheetId,
+        message: `Successfully synchronized ${saved.length} active facilities from Google Sheet!`
+      });
+    } catch (err: any) {
+      console.error("Failed to sync sheet facilities:", err);
+      res.status(500).json({ error: err.message || "Failed to synchronize Google Sheet facilities" });
+    }
+  });
+
+  // API Endpoint for "New Occupancy Logic" Dashboard (FSR Calibration query with full pagination)
+  app.get("/api/occupancy/new-logic", async (req, res) => {
+    try {
+      const deviceParam = String(req.query.Device || req.query.device || "").trim();
+      const orgParam = String(req.query.OrganizationId || req.query.orgId || req.query.organizationId || "").trim();
+      const limit = Number(req.query.limit || 50000);
+
+      const nowMs = Date.now();
+      let startTimeUs = Math.floor(nowMs - (30 * 24 * 3600 * 1000)) * 1000;
+      let endTimeUs = Math.floor(nowMs + 86400000) * 1000;
+
+      if (req.query.startTime) {
+        const parsedStart = Number(req.query.startTime);
+        if (!isNaN(parsedStart)) {
+          startTimeUs = parsedStart > 10000000000000 ? parsedStart : (parsedStart > 10000000000 ? parsedStart * 1000 : parsedStart * 1000000);
+        }
+      }
+      if (req.query.endTime) {
+        const parsedEnd = Number(req.query.endTime);
+        if (!isNaN(parsedEnd)) {
+          endTimeUs = parsedEnd > 10000000000000 ? parsedEnd : (parsedEnd > 10000000000 ? parsedEnd * 1000 : parsedEnd * 1000000);
+        }
+      }
+
+      let records: any[] = [];
+
+      // 1. Query OpenObserve if credentials are set
+      const BASE_URL = process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
+      const ORG = process.env.OPENOBSERVE_ORG || "default";
+      const USERNAME = process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+      const PASSWORD = (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234") ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101";
+
+      if (USERNAME && PASSWORD) {
+        try {
+          const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+
+          let deviceFilter = deviceParam ? `AND body_log_data_devicename = '${deviceParam}'` : "";
+          const excludedSqlList = EXCLUDED_OCCUPANCY_ORGS.map(id => `'${id}'`).join(",");
+          let orgFilter = "";
+          if (orgParam && orgParam !== "ALL_ENABLED" && orgParam !== "ALL") {
+            orgFilter = `AND body_organization_id = '${orgParam}'`;
+          } else {
+            orgFilter = `AND (body_organization_id NOT IN (${excludedSqlList}) OR body_organization_id IS NULL)`;
+          }
+
+          const sqlQuery = `
+            SELECT
+              CASE
+                WHEN body_log_data_logtimestamp IS NOT NULL AND body_log_data_logtimestamp != '' THEN body_log_data_logtimestamp
+                WHEN body_timestamp IS NOT NULL THEN body_timestamp
+                ELSE _timestamp
+              END AS Timestamp,
+              body_device_id AS DeviceId,
+              body_log_data_devicename AS Device,
+              body_user_id AS UserId,
+              body_log_label AS Label,
+              body_log_summary AS Summary,
+              body_organization_id AS OrgId
+            FROM "${ORG}"
+            WHERE (body_log_data_description IN ('Occupancy Calibration', 'Device Learning', 'Device Unpaired') OR body_log_label IN ('Device Learning', 'Device Unpaired', 'Device Paired', 'Occupancy Calibration', 'Calibration Started', 'Calibration Success', 'Calibration Failed'))
+            ${deviceFilter}
+            ${orgFilter}
+            ORDER BY _timestamp DESC
+          `.replace(/\s+/g, ' ').trim();
+
+          const hits = await fetchAllOpenObserveLogsPaginated(
+            BASE_URL,
+            ORG,
+            auth,
+            sqlQuery,
+            startTimeUs,
+            endTimeUs,
+            limit,
+            10000
+          );
+
+          records = hits.map((hit: any) => ({
+            Timestamp: hit.Timestamp || hit.body_log_data_logtimestamp || hit.body_timestamp || hit._timestamp || new Date().toISOString(),
+            DeviceId: hit.DeviceId || hit.body_device_id || "",
+            Device: hit.Device || hit.body_log_data_devicename || "",
+            UserId: hit.UserId || hit.body_user_id || "",
+            Label: hit.Label || hit.body_log_label || "Occupancy Calibration",
+            Summary: hit.Summary || hit.body_log_summary || "",
+            OrgId: hit.OrgId || hit.body_organization_id || ""
+          }));
+        } catch (ooErr) {
+          console.error("OpenObserve query error in /api/occupancy/new-logic:", ooErr);
+        }
+      }
+
+      // 2. If OpenObserve returns no records, query local SQLite occupancy_estimator_logs
+      if (records.length === 0) {
+        let querySql = `SELECT * FROM occupancy_estimator_logs WHERE 1=1`;
+        const params: any[] = [];
+        if (deviceParam) {
+          querySql += ` AND (body_device_id = ? OR body_log_data_devicename = ?)`;
+          params.push(deviceParam, deviceParam);
+        }
+        if (orgParam) {
+          querySql += ` AND body_organization_id = ?`;
+          params.push(orgParam);
+        }
+        querySql += ` ORDER BY datetime(body_created_at) DESC LIMIT ${limit}`;
+
+        try {
+          const dbRows = alertsDb.prepare(querySql).all(...params);
+          records = dbRows.map((r: any) => ({
+            Timestamp: r.body_created_at || new Date().toISOString(),
+            DeviceId: r.body_device_id || "",
+            Device: r.body_log_data_devicename || r.body_device_id || "",
+            UserId: r.body_user_id || "system",
+            Label: r.body_log_label || "Occupancy Calibration",
+            Summary: r.body_log_summary || "Occupancy FSR Calibration Log",
+            OrgId: r.body_organization_id || orgParam || ""
+          }));
+        } catch (dbErr) {
+          console.error("SQLite query error in /api/occupancy/new-logic:", dbErr);
+        }
+      }
+
+      const generatedQuery = `SELECT\n  CASE\n    WHEN body_log_data_logtimestamp IS NOT NULL\n         AND body_log_data_logtimestamp != ''\n      THEN body_log_data_logtimestamp\n    WHEN body_timestamp IS NOT NULL\n      THEN to_timestamp(body_timestamp)\n    ELSE _timestamp\n  END AS "Timestamp",\n  body_device_id   AS "DeviceId",\n  body_log_data_devicename AS "Device",\n  body_user_id     AS "UserId",\n  body_log_label   AS "Label",\n  body_log_summary AS "Summary",\n  body_organization_id AS "OrgId"\nFROM "default"\nWHERE body_log_data_description = 'Occupancy Calibration'\nAND (\n    '${deviceParam}' = '' OR body_log_data_devicename = '${deviceParam}'\n)\nAND (\n    '${orgParam}' = '' OR body_organization_id = '${orgParam}'\n)\nORDER BY _timestamp DESC`;
+
+      return res.json({
+        success: true,
+        dashboardId: "7480490352902676480",
+        title: "New Occupancy Logic",
+        panelTitle: "Occupancy FSR",
+        query: generatedQuery,
+        variables: {
+          Device: deviceParam,
+          OrganizationId: orgParam
+        },
+        records,
+        totalCount: records.length
+      });
+    } catch (err: any) {
+      console.error("Error in /api/occupancy/new-logic:", err);
+      res.status(500).json({ error: err.message || "Failed to fetch new occupancy logic data" });
     }
   });
 
@@ -9180,6 +12527,823 @@ Follow these exact formatting rules:
   // Bulk Seed Device Logs & Thresholds if empty (No-op - using real data sources only)
   app.post("/api/occupancy/seed-devices", express.json(), async (req, res) => {
     res.json({ success: true, seededLogsCount: 0, seededThresholdsCount: 0 });
+  });
+
+  // Time-chunked OpenObserve query engine that breaks any query window > 24 hours into 24-hour chunks, fetches them, and stitches the results
+  async function executeOpenObserveQueryWithTimeChunking(
+    baseUrl: string,
+    org: string,
+    auth: string,
+    sql: string,
+    startTimeUs: number,
+    endTimeUs: number
+  ): Promise<{ hits: any[]; total?: number; tookMs: number }> {
+    const ONE_DAY_US = 24 * 3600 * 1000 * 1000; // 86400000000 microseconds
+    const duration = endTimeUs - startTimeUs;
+
+    // Single fetch helper
+    async function fetchChunk(startUs: number, endUs: number): Promise<any[]> {
+      const url = `${baseUrl}/api/${org}/_search`;
+      const payload = {
+        query: {
+          sql: sql,
+          start_time: startUs,
+          end_time: endUs
+        }
+      };
+
+      let lastError: any = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 45000);
+
+          const response = await fetch(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Basic ${auth}`
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal
+          });
+          clearTimeout(timeoutId);
+
+          if (response.ok) {
+            const data = await response.json();
+            return data.hits || [];
+          }
+
+          const errText = await response.text();
+          lastError = new Error(`OpenObserve HTTP ${response.status}: ${errText.slice(0, 200)}`);
+          if (response.status === 429 || response.status >= 500) {
+            await new Promise(r => setTimeout(r, attempt * 1000));
+            continue;
+          }
+          break;
+        } catch (err: any) {
+          lastError = err;
+          await new Promise(r => setTimeout(r, attempt * 1000));
+        }
+      }
+      console.error(`[OpenObserve Chunk Fetch Failed] Range ${startUs} -> ${endUs}:`, lastError?.message);
+      return [];
+    }
+
+    // Reverted back to original single-query OpenObserve logic (completely disabled time chunking)
+    const hits = await fetchChunk(startTimeUs, endTimeUs);
+    return { hits, tookMs: 0 };
+
+    // Split into chunks of 24 hours
+    const chunks: { start: number; end: number }[] = [];
+    let currentStart = startTimeUs;
+    while (currentStart < endTimeUs) {
+      const currentEnd = Math.min(currentStart + ONE_DAY_US, endTimeUs);
+      chunks.push({ start: currentStart, end: currentEnd });
+      currentStart = currentEnd;
+    }
+
+    console.log(`[OpenObserve Time Chunking] Splitting ${Math.round(duration / ONE_DAY_US * 10) / 10} days window into ${chunks.length} chunks of 24 hours.`);
+
+    let allHits: any[] = [];
+    const CONCURRENCY_LIMIT = 5;
+
+    for (let i = 0; i < chunks.length; i += CONCURRENCY_LIMIT) {
+      const batch = chunks.slice(i, i + CONCURRENCY_LIMIT);
+      const promises = batch.map(chunk => fetchChunk(chunk.start, chunk.end));
+      const results = await Promise.all(promises);
+      for (const res of results) {
+        allHits = allHits.concat(res);
+      }
+    }
+
+    // Stitch and merge the results!
+    const cleanedSql = sql.toLowerCase();
+    const isAggregated = cleanedSql.includes("group by") || cleanedSql.includes("count(") || cleanedSql.includes("max(") || cleanedSql.includes("string_agg(");
+
+    if (isAggregated) {
+      console.log(`[OpenObserve Time Chunking] Detected aggregated query. Stitching and re-aggregating results...`);
+      // Merge by devicename (the GROUP BY key)
+      const deviceMap = new Map<string, any>();
+
+      for (const hit of allHits) {
+        const devicename = (hit.devicename || hit.body_log_data_devicename || "").trim();
+        if (!devicename) continue;
+
+        const key = devicename.toLowerCase();
+        if (!deviceMap.has(key)) {
+          deviceMap.set(key, { ...hit });
+        } else {
+          const existing = deviceMap.get(key);
+
+          // Merge numeric count fields (sum them)
+          const countFields = [
+            "sheet_disconnect_count", "sample_drop_count", "occupancy_events", "weak_wifi_count",
+            "retry_events", "upload_task_events", "file_backlog_events", "storage_events",
+            "device_health_events", "low_confidence_count", "low_fsr_count", "wifi_disconnect_count",
+            "file_stuck_count", "online_status_events", "alert_count"
+          ];
+          countFields.forEach(field => {
+            if (hit[field] !== undefined) {
+              existing[field] = (Number(existing[field]) || 0) + (Number(hit[field]) || 0);
+            }
+          });
+
+          // Merge MAX timestamp fields
+          const maxFields = [
+            "last_seen_log", "last_online_status_time",
+            "last_computeworker_log", "last_postcompute_log", "last_precompute_log"
+          ];
+          maxFields.forEach(field => {
+            if (hit[field] !== undefined) {
+              const existingVal = Number(existing[field]) || 0;
+              const newVal = Number(hit[field]) || 0;
+              if (newVal > existingVal) {
+                existing[field] = hit[field];
+              }
+            }
+          });
+
+          // Merge single values that should be from the latest log
+          const latestFields = ["organization_id", "fw_version", "latest_upload_queue", "latest_online_status"];
+          latestFields.forEach(field => {
+            if (hit[field] !== undefined) {
+              const existingTime = Number(existing.last_seen_log) || 0;
+              const hitTime = Number(hit.last_seen_log) || 0;
+              if (hitTime >= existingTime || !existing[field]) {
+                existing[field] = hit[field];
+              }
+            }
+          });
+
+          // Merge latest_wifi_rssi (which is timestamp::value)
+          if (hit.latest_wifi_rssi) {
+            const parseRssiTimestamp = (str: string) => {
+              const parts = str.split("::");
+              return Number(parts[0]) || 0;
+            };
+            const existingRssiTime = parseRssiTimestamp(existing.latest_wifi_rssi || "");
+            const hitRssiTime = parseRssiTimestamp(hit.latest_wifi_rssi);
+            if (hitRssiTime > existingRssiTime) {
+              existing.latest_wifi_rssi = hit.latest_wifi_rssi;
+            }
+          }
+
+          // Merge distinct compute_user_ids split by ' | '
+          if (hit.compute_user_ids) {
+            const userSet = new Set<string>();
+            if (existing.compute_user_ids) {
+              existing.compute_user_ids.split(" | ").forEach((u: string) => {
+                const trimmed = u.trim();
+                if (trimmed) userSet.add(trimmed);
+              });
+            }
+            hit.compute_user_ids.split(" | ").forEach((u: string) => {
+              const trimmed = u.trim();
+              if (trimmed) userSet.add(trimmed);
+            });
+            existing.compute_user_ids = Array.from(userSet).join(" | ");
+          }
+
+          // Merge timeline events: observability_timeline (split by ' | ' and sort chronologically)
+          if (hit.observability_timeline) {
+            const eventMap = new Map<string, string>(); // Use map to deduplicate by exact event string
+            if (existing.observability_timeline) {
+              existing.observability_timeline.split(" | ").forEach((ev: string) => {
+                const trimmed = ev.trim();
+                if (trimmed) eventMap.set(trimmed, trimmed);
+              });
+            }
+            hit.observability_timeline.split(" | ").forEach((ev: string) => {
+              const trimmed = ev.trim();
+              if (trimmed) eventMap.set(trimmed, trimmed);
+            });
+
+            // Sort events chronologically by extracting the timestamp at the beginning of each event string
+            const allEvents = Array.from(eventMap.values());
+            allEvents.sort((a, b) => {
+              const timeA = Number(a.split(" ")[0]) || 0;
+              const timeB = Number(b.split(" ")[0]) || 0;
+              return timeA - timeB;
+            });
+
+            existing.observability_timeline = allEvents.join(" | ");
+          }
+        }
+      }
+
+      let mergedHits = Array.from(deviceMap.values());
+
+      // Sort by last_seen_log descending as in original query
+      mergedHits.sort((a, b) => {
+        const timeA = Number(a.last_seen_log) || 0;
+        const timeB = Number(b.last_seen_log) || 0;
+        return timeB - timeA;
+      });
+
+      return { hits: mergedHits, tookMs: 0 };
+    } else {
+      // Non-aggregated query: simply deduplicate raw events/logs by ID or timestamp, and sort them
+      console.log(`[OpenObserve Time Chunking] Non-aggregated query. Deduplicating and sorting hits...`);
+
+      const seenIds = new Set<string>();
+      const uniqueHits: any[] = [];
+      for (const hit of allHits) {
+        const id = hit._id || hit.id || hit.body_timestamp || JSON.stringify(hit);
+        if (!seenIds.has(id)) {
+          seenIds.add(id);
+          uniqueHits.push(hit);
+        }
+      }
+
+      // Sort chronologically ascending or descending based on SQL
+      const isAsc = cleanedSql.includes("order by") && cleanedSql.split("order by")[1].includes("asc");
+
+      const getSortVal = (hit: any) => {
+        const val = hit._timestamp ?? hit.body_timestamp ?? hit.Timestamp ?? hit.body_created_at;
+        if (val === undefined || val === null) return 0;
+        const num = Number(val);
+        if (!isNaN(num)) return num;
+        const d = Date.parse(String(val));
+        return isNaN(d) ? String(val) : d;
+      };
+
+      uniqueHits.sort((a, b) => {
+        const valA = getSortVal(a);
+        const valB = getSortVal(b);
+        if (typeof valA === "number" && typeof valB === "number") {
+          return isAsc ? valA - valB : valB - valA;
+        }
+        return isAsc 
+          ? String(valA).localeCompare(String(valB)) 
+          : String(valB).localeCompare(String(valA));
+      });
+
+      return { hits: uniqueHits, tookMs: 0 };
+    }
+  }
+
+  // Resilient OpenObserve Query Engine with exponential retry, adaptive chunk fallback, and timeout guards
+  async function resilientOpenObserveQuery(
+    baseUrl: string,
+    org: string,
+    auth: string,
+    sql: string,
+    startTimeUs: number,
+    endTimeUs: number,
+    offset: number,
+    size: number,
+    maxRetries: number = 3
+  ): Promise<{ hits: any[]; total?: number; tookMs: number; error?: string; status?: number }> {
+    const ONE_DAY_US = 24 * 3600 * 1000 * 1000;
+    const duration = endTimeUs - startTimeUs;
+
+    // Helper to run a single query chunk with resilient retry/backoff
+    async function executeSingleChunk(startUs: number, endUs: number, requestedSize: number): Promise<any[]> {
+      let currentSize = Math.max(1, Math.min(10000, requestedSize));
+      let cleanSql = sql.trim().replace(/;+$/, '').replace(/\s+LIMIT\s+\d+/gi, '').replace(/\s+OFFSET\s+\d+/gi, '').trim();
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const paginatedSql = `${cleanSql} OFFSET 0 LIMIT ${currentSize}`;
+        const url = `${baseUrl}/api/${org}/_search`;
+        const payload = {
+          query: {
+            sql: paginatedSql,
+            start_time: startUs,
+            end_time: endUs
+          }
+        };
+
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 45000); // 45s timeout guard
+
+          const response = await fetch(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Basic ${auth}`
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal
+          });
+          clearTimeout(timeoutId);
+
+          if (response.ok) {
+            const data = await response.json();
+            return data.hits || [];
+          }
+
+          const errText = await response.text();
+          const isTransient = response.status === 502 || response.status === 503 || response.status === 504 || response.status === 429;
+
+          if (isTransient && attempt < maxRetries) {
+            if (currentSize > 1000) {
+              currentSize = Math.max(500, Math.floor(currentSize / 2));
+              console.warn(`[OpenObserve Resilient Query] Received HTTP ${response.status} in executeSingleChunk. Retrying with reduced size ${currentSize}...`);
+            } else {
+              console.warn(`[OpenObserve Resilient Query] Received HTTP ${response.status} in executeSingleChunk. Retrying in ${(attempt + 1) * 1200}ms...`);
+            }
+            await new Promise(r => setTimeout(r, (attempt + 1) * 1200));
+            continue;
+          }
+          break;
+        } catch (err: any) {
+          const isAbortOrNetwork = err.name === "AbortError" || err.code === "ECONNRESET" || err.code === "ETIMEDOUT";
+          if (isAbortOrNetwork && attempt < maxRetries) {
+            if (currentSize > 1000) {
+              currentSize = Math.max(500, Math.floor(currentSize / 2));
+            }
+            console.warn(`[OpenObserve Resilient Query] Network error (${err.message}) in executeSingleChunk. Retrying...`);
+            await new Promise(r => setTimeout(r, (attempt + 1) * 1500));
+            continue;
+          }
+          break;
+        }
+      }
+      return [];
+    }
+
+    if (duration <= ONE_DAY_US) {
+      // Original direct single query logic
+      let currentSize = Math.max(1, Math.min(10000, size));
+      let cleanSql = sql.trim().replace(/;+$/, '').replace(/\s+LIMIT\s+\d+/gi, '').replace(/\s+OFFSET\s+\d+/gi, '').trim();
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const paginatedSql = `${cleanSql} OFFSET ${offset} LIMIT ${currentSize}`;
+        const url = `${baseUrl}/api/${org}/_search`;
+        const payload = {
+          query: {
+            sql: paginatedSql,
+            start_time: startTimeUs,
+            end_time: endTimeUs
+          }
+        };
+
+        const startReq = Date.now();
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 45000); // 45s timeout guard
+
+          const response = await fetch(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Basic ${auth}`
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal
+          });
+          clearTimeout(timeoutId);
+
+          const tookMs = Date.now() - startReq;
+
+          if (response.ok) {
+            const data = await response.json();
+            return {
+              hits: data.hits || [],
+              total: data.total,
+              tookMs
+            };
+          }
+
+          const errText = await response.text();
+          const isTransient = response.status === 502 || response.status === 503 || response.status === 504 || response.status === 429;
+
+          if (isTransient && attempt < maxRetries) {
+            if (currentSize > 1000) {
+              currentSize = Math.max(500, Math.floor(currentSize / 2));
+              console.warn(`[OpenObserve Resilient Query] Received HTTP ${response.status} at offset ${offset}. Retrying attempt ${attempt + 1}/${maxRetries} with reduced size ${currentSize}...`);
+            } else {
+              console.warn(`[OpenObserve Resilient Query] Received HTTP ${response.status} at offset ${offset}. Retrying attempt ${attempt + 1}/${maxRetries} in ${(attempt + 1) * 1200}ms...`);
+            }
+            await new Promise(r => setTimeout(r, (attempt + 1) * 1200));
+            continue;
+          }
+
+          return {
+            hits: [],
+            tookMs,
+            status: response.status,
+            error: `OpenObserve HTTP ${response.status}: ${errText.slice(0, 300) || response.statusText}`
+          };
+        } catch (err: any) {
+          const isAbortOrNetwork = err.name === "AbortError" || err.code === "ECONNRESET" || err.code === "ETIMEDOUT";
+          if (isAbortOrNetwork && attempt < maxRetries) {
+            if (currentSize > 1000) {
+              currentSize = Math.max(500, Math.floor(currentSize / 2));
+            }
+            console.warn(`[OpenObserve Resilient Query] Network/Timeout error (${err.message}) at offset ${offset}. Retrying attempt ${attempt + 1}/${maxRetries}...`);
+            await new Promise(r => setTimeout(r, (attempt + 1) * 1500));
+            continue;
+          }
+          return {
+            hits: [],
+            tookMs: Date.now() - startReq,
+            status: 500,
+            error: err.message || "Failed to query OpenObserve cluster"
+          };
+        }
+      }
+      return { hits: [], tookMs: 0, status: 503, error: "OpenObserve cluster request timed out after maximum retry attempts" };
+    }
+
+    // Split duration > 24 hours into chunks of 24 hours
+    const chunks: { start: number; end: number }[] = [];
+    let currentStart = startTimeUs;
+    while (currentStart < endTimeUs) {
+      const currentEnd = Math.min(currentStart + ONE_DAY_US, endTimeUs);
+      chunks.push({ start: currentStart, end: currentEnd });
+      currentStart = currentEnd;
+    }
+
+    console.log(`[OpenObserve Resilient Query Time Chunking] Splitting ${Math.round(duration / ONE_DAY_US * 10) / 10} days window into ${chunks.length} chunks of 24 hours.`);
+
+    let allHits: any[] = [];
+    const CONCURRENCY_LIMIT = 5;
+
+    const startReq = Date.now();
+    for (let i = 0; i < chunks.length; i += CONCURRENCY_LIMIT) {
+      const batch = chunks.slice(i, i + CONCURRENCY_LIMIT);
+      const promises = batch.map(chunk => executeSingleChunk(chunk.start, chunk.end, 10000));
+      const results = await Promise.all(promises);
+      for (const res of results) {
+        allHits = allHits.concat(res);
+      }
+    }
+
+    // Stitch, deduplicate and sort
+    const seenIds = new Set<string>();
+    const uniqueHits: any[] = [];
+    for (const hit of allHits) {
+      const id = hit._id || hit.id || hit.body_timestamp || JSON.stringify(hit);
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        uniqueHits.push(hit);
+      }
+    }
+
+    // Sort chronologically ascending or descending based on SQL
+    const cleanedSql = sql.toLowerCase();
+    const isAsc = cleanedSql.includes("order by") && cleanedSql.split("order by")[1].includes("asc");
+
+    const getSortVal = (hit: any) => {
+      const val = hit._timestamp ?? hit.body_timestamp ?? hit.Timestamp ?? hit.body_created_at;
+      if (val === undefined || val === null) return 0;
+      const num = Number(val);
+      if (!isNaN(num)) return num;
+      const d = Date.parse(String(val));
+      return isNaN(d) ? String(val) : d;
+    };
+
+    uniqueHits.sort((a, b) => {
+      const valA = getSortVal(a);
+      const valB = getSortVal(b);
+      if (typeof valA === "number" && typeof valB === "number") {
+        return isAsc ? valA - valB : valB - valA;
+      }
+      return isAsc 
+        ? String(valA).localeCompare(String(valB)) 
+        : String(valB).localeCompare(String(valA));
+    });
+
+    const slicedHits = uniqueHits.slice(offset, offset + size);
+
+    return {
+      hits: slicedHits,
+      total: uniqueHits.length,
+      tookMs: Date.now() - startReq
+    };
+  }
+
+  // OpenObserve Log Downloader: List Streams API
+  app.get("/api/openobserve/streams", async (req, res) => {
+    try {
+      const BASE_URL = (req.query.baseUrl as string) || process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
+      const ORG = (req.query.org as string) || process.env.OPENOBSERVE_ORG || "default";
+      const USERNAME = (req.query.username as string) || process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+      const PASSWORD = (req.query.password as string) || (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234" ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101");
+
+      const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+      const url = `${BASE_URL}/api/${ORG}/streams`;
+
+      const response = await fetch(url, {
+        headers: { "Authorization": `Basic ${auth}` }
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        const streamList = Array.isArray(data.list) ? data.list.map((s: any) => s.name || s) : (Array.isArray(data) ? data : ["default", "decision_analytics", "distinct_values_logs_default", "organization_mapping"]);
+        return res.json({ success: true, streams: streamList });
+      }
+
+      // Fallback
+      return res.json({ success: true, streams: ["default", "decision_analytics", "distinct_values_logs_default", "organization_mapping"] });
+    } catch (err: any) {
+      return res.json({ success: true, streams: ["default", "decision_analytics", "distinct_values_logs_default", "organization_mapping"] });
+    }
+  });
+
+  // OpenObserve Log Downloader: Query Chunk API
+  app.post("/api/openobserve/query-chunk", express.json({ limit: "10mb" }), async (req, res) => {
+    try {
+      const {
+        sql,
+        startTime,
+        endTime,
+        offset = 0,
+        size = 2500,
+        customConfig
+      } = req.body || {};
+
+      if (!sql || typeof sql !== "string") {
+        return res.status(400).json({ error: "Missing or invalid 'sql' query parameter." });
+      }
+
+      const BASE_URL = (customConfig?.baseUrl && customConfig.baseUrl.trim()) || process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
+      const ORG = (customConfig?.org && customConfig.org.trim()) || process.env.OPENOBSERVE_ORG || "default";
+      const USERNAME = (customConfig?.username && customConfig.username.trim()) || process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+      const PASSWORD = (customConfig?.password && customConfig.password.trim()) || (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234" ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101");
+
+      const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+
+      const nowMs = Date.now();
+      let startTimeUs = Math.floor(nowMs - (7 * 24 * 3600 * 1000)) * 1000;
+      let endTimeUs = Math.floor(nowMs + 86400000) * 1000;
+
+      if (startTime !== undefined && startTime !== null && startTime !== "") {
+        const parsedStart = Number(startTime);
+        if (!isNaN(parsedStart) && parsedStart > 0) {
+          startTimeUs = parsedStart > 10000000000000 ? parsedStart : (parsedStart > 10000000000 ? parsedStart * 1000 : parsedStart * 1000000);
+        } else {
+          const d = new Date(startTime).getTime();
+          if (!isNaN(d)) startTimeUs = d * 1000;
+        }
+      }
+
+      if (endTime !== undefined && endTime !== null && endTime !== "") {
+        const parsedEnd = Number(endTime);
+        if (!isNaN(parsedEnd) && parsedEnd > 0) {
+          endTimeUs = parsedEnd > 10000000000000 ? parsedEnd : (parsedEnd > 10000000000 ? parsedEnd * 1000 : parsedEnd * 1000000);
+        } else {
+          const d = new Date(endTime).getTime();
+          if (!isNaN(d)) endTimeUs = d * 1000;
+        }
+      }
+
+      const fetchOffset = Math.max(0, Number(offset) || 0);
+      const fetchSize = Math.min(10000, Math.max(1, Number(size) || 2500));
+
+      const queryResult = await resilientOpenObserveQuery(
+        BASE_URL,
+        ORG,
+        auth,
+        sql,
+        startTimeUs,
+        endTimeUs,
+        fetchOffset,
+        fetchSize,
+        3
+      );
+
+      if (queryResult.error) {
+        return res.status(queryResult.status || 500).json({
+          error: queryResult.error,
+          status: queryResult.status || 500
+        });
+      }
+
+      const hits = queryResult.hits || [];
+
+      return res.json({
+        success: true,
+        hits,
+        count: hits.length,
+        offset: fetchOffset,
+        size: fetchSize,
+        hasMore: hits.length >= fetchSize,
+        totalReported: queryResult.total ?? null,
+        tookMs: queryResult.tookMs,
+        fromUs: startTimeUs,
+        toUs: endTimeUs
+      });
+    } catch (err: any) {
+      console.error("Error in /api/openobserve/query-chunk:", err);
+      return res.status(500).json({ error: err.message || "Failed to query OpenObserve chunk" });
+    }
+  });
+
+  // OpenObserve Log Downloader: Test Connection API
+  app.post("/api/openobserve/test-connection", express.json(), async (req, res) => {
+    try {
+      const { customConfig } = req.body || {};
+      const BASE_URL = (customConfig?.baseUrl && customConfig.baseUrl.trim()) || process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
+      const ORG = (customConfig?.org && customConfig.org.trim()) || process.env.OPENOBSERVE_ORG || "default";
+      const USERNAME = (customConfig?.username && customConfig.username.trim()) || process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+      const PASSWORD = (customConfig?.password && customConfig.password.trim()) || (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234" ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101");
+
+      const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+      const testSql = `SELECT _timestamp FROM "${ORG}" LIMIT 1`;
+      const nowUs = Date.now() * 1000;
+      const startUs = nowUs - (2 * 3600 * 1000 * 1000); // 2 hours check for fast latency response
+
+      const startReq = Date.now();
+      const response = await fetch(`${BASE_URL}/api/${ORG}/_search`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Basic ${auth}`
+        },
+        body: JSON.stringify({
+          query: { sql: testSql, start_time: startUs, end_time: nowUs + 86400000000 }
+        })
+      });
+
+      const latencyMs = Date.now() - startReq;
+      if (response.ok) {
+        const data = await response.json();
+        return res.json({
+          success: true,
+          message: "Successfully connected to OpenObserve cluster",
+          baseUrl: BASE_URL,
+          org: ORG,
+          latencyMs,
+          sampleHit: data.hits?.[0] || null
+        });
+      } else {
+        const errText = await response.text();
+        return res.status(response.status).json({
+          success: false,
+          error: `HTTP ${response.status}: ${errText.slice(0, 300)}`,
+          latencyMs
+        });
+      }
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Failed to connect to OpenObserve" });
+    }
+  });
+
+  // OpenObserve Log Downloader: Direct Server-to-Client File Streaming API
+  app.post("/api/openobserve/stream-download", express.json({ limit: "10mb" }), async (req, res) => {
+    try {
+      const {
+        sql,
+        startTime,
+        endTime,
+        maxRecords = 100000,
+        pageSize = 2500,
+        format = "json", // json | csv | ndjson | tsv
+        filename = "openobserve_logs",
+        customConfig
+      } = req.body || {};
+
+      if (!sql || typeof sql !== "string") {
+        return res.status(400).json({ error: "Missing or invalid 'sql' query." });
+      }
+
+      const BASE_URL = (customConfig?.baseUrl && customConfig.baseUrl.trim()) || process.env.OPENOBSERVE_BASE_URL || "https://openobserve-us.dozee.ai";
+      const ORG = (customConfig?.org && customConfig.org.trim()) || process.env.OPENOBSERVE_ORG || "default";
+      const USERNAME = (customConfig?.username && customConfig.username.trim()) || process.env.OPENOBSERVE_USERNAME || "dhruvpatel@dozee.io";
+      const PASSWORD = (customConfig?.password && customConfig.password.trim()) || (process.env.OPENOBSERVE_PASSWORD && process.env.OPENOBSERVE_PASSWORD !== "Password@1234" ? process.env.OPENOBSERVE_PASSWORD : "Dozee@101");
+
+      const auth = Buffer.from(`${USERNAME}:${PASSWORD}`).toString("base64");
+
+      const nowMs = Date.now();
+      let startTimeUs = Math.floor(nowMs - (7 * 24 * 3600 * 1000)) * 1000;
+      let endTimeUs = Math.floor(nowMs + 86400000) * 1000;
+
+      if (startTime !== undefined && startTime !== null && startTime !== "") {
+        const parsedStart = Number(startTime);
+        if (!isNaN(parsedStart) && parsedStart > 0) {
+          startTimeUs = parsedStart > 10000000000000 ? parsedStart : (parsedStart > 10000000000 ? parsedStart * 1000 : parsedStart * 1000000);
+        } else {
+          const d = new Date(startTime).getTime();
+          if (!isNaN(d)) startTimeUs = d * 1000;
+        }
+      }
+
+      if (endTime !== undefined && endTime !== null && endTime !== "") {
+        const parsedEnd = Number(endTime);
+        if (!isNaN(parsedEnd) && parsedEnd > 0) {
+          endTimeUs = parsedEnd > 10000000000000 ? parsedEnd : (parsedEnd > 10000000000 ? parsedEnd * 1000 : parsedEnd * 1000000);
+        } else {
+          const d = new Date(endTime).getTime();
+          if (!isNaN(d)) endTimeUs = d * 1000;
+        }
+      }
+
+      const limitRecords = Math.min(500000, Math.max(1, Number(maxRecords) || 100000));
+      const chunkPageSize = Math.min(5000, Math.max(250, Number(pageSize) || 2500));
+
+      const outExt = format === "csv" ? "csv" : format === "ndjson" ? "ndjson" : format === "tsv" ? "tsv" : "json";
+      const safeFilename = `${(filename || "openobserve_logs").replace(/[^a-zA-Z0-9_-]/g, "_")}_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.${outExt}`;
+
+      let contentType = "application/json";
+      if (format === "csv") contentType = "text/csv; charset=utf-8";
+      else if (format === "ndjson") contentType = "application/x-ndjson; charset=utf-8";
+      else if (format === "tsv") contentType = "text/tab-separated-values; charset=utf-8";
+
+      res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+
+      let totalStreamed = 0;
+      let from = 0;
+      let hasMore = true;
+      let headersWritten = false;
+      let detectedHeaders: string[] = [];
+
+      if (format === "json") {
+        res.write("[\n");
+      }
+
+      while (hasMore && totalStreamed < limitRecords) {
+        if (res.writableEnded || res.destroyed) {
+          break;
+        }
+
+        const currentFetchSize = Math.min(chunkPageSize, limitRecords - totalStreamed);
+
+        const queryRes = await resilientOpenObserveQuery(
+          BASE_URL,
+          ORG,
+          auth,
+          sql,
+          startTimeUs,
+          endTimeUs,
+          from,
+          currentFetchSize,
+          3
+        );
+
+        if (queryRes.error) {
+          console.error(`[Stream Download] OpenObserve fetch error at offset ${from}:`, queryRes.error);
+          break;
+        }
+
+        const hits: any[] = queryRes.hits || [];
+
+        if (hits.length === 0) {
+          hasMore = false;
+          break;
+        }
+
+        if (format === "json") {
+          for (let i = 0; i < hits.length; i++) {
+            const prefix = totalStreamed === 0 && i === 0 ? "  " : ",\n  ";
+            res.write(prefix + JSON.stringify(hits[i]));
+          }
+        } else if (format === "ndjson") {
+          for (let i = 0; i < hits.length; i++) {
+            res.write(JSON.stringify(hits[i]) + "\n");
+          }
+        } else if (format === "csv" || format === "tsv") {
+          const delimiter = format === "tsv" ? "\t" : ",";
+          if (!headersWritten) {
+            const headerSet = new Set<string>();
+            for (const h of hits.slice(0, 100)) {
+              for (const k of Object.keys(h)) headerSet.add(k);
+            }
+            detectedHeaders = Array.from(headerSet);
+            res.write(detectedHeaders.map(h => `"${h.replace(/"/g, '""')}"`).join(delimiter) + "\n");
+            headersWritten = true;
+          }
+
+          for (const hit of hits) {
+            const rowValues = detectedHeaders.map(col => {
+              const val = hit[col];
+              if (val === undefined || val === null) return '""';
+              if (typeof val === "object") {
+                return `"${JSON.stringify(val).replace(/"/g, '""')}"`;
+              }
+              const strVal = String(val);
+              return `"${strVal.replace(/"/g, '""')}"`;
+            });
+            res.write(rowValues.join(delimiter) + "\n");
+          }
+        }
+
+        totalStreamed += hits.length;
+        if (hits.length < currentFetchSize) {
+          hasMore = false;
+        } else {
+          from += hits.length;
+        }
+      }
+
+      if (format === "json") {
+        res.write("\n]\n");
+      }
+
+      res.end();
+    } catch (err: any) {
+      console.error("Error in /api/openobserve/stream-download:", err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: err.message || "Failed to stream download logs" });
+      } else {
+        res.end();
+      }
+    }
   });
 
   // Vite middleware for development

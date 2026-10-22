@@ -8,11 +8,13 @@ import {
   ArrowLeft, 
   Building2, 
   TrendingUp,
-  LayoutDashboard
+  LayoutDashboard,
+  Database
 } from 'lucide-react';
 import AckSingleOrg from './AckSingleOrg';
 import AckMultiOrg from './AckMultiOrg';
 import AckAnalyticsDashboardView from './AckAnalyticsDashboardView';
+import BulkSyncModal from './BulkSyncModal';
 
 interface AckDashboardProps {
   onBack: () => void;
@@ -22,6 +24,7 @@ export default function AckDashboard({ onBack }: AckDashboardProps) {
   const [activeTab, setActiveTab] = useState<"dashboard" | "multi" | "single">("dashboard");
   const [themeMode] = useState<"classicDark" | "excelLight">("excelLight");
   const [timezone, setTimezone] = useState<string>("America/Chicago");
+  const [showBulkSyncModal, setShowBulkSyncModal] = useState<boolean>(false);
 
   return (
     <div id="ack-dashboard-root" className={`min-h-screen flex flex-col font-sans transition-colors duration-300 ${
@@ -50,6 +53,14 @@ export default function AckDashboard({ onBack }: AckDashboardProps) {
               }`}>Notification Acknowledgement Analytics</h1>
             </div>
           </div>
+
+          <button
+            onClick={() => setShowBulkSyncModal(true)}
+            className="px-4 py-2 bg-[#0055D2] hover:bg-[#0041a8] text-white font-bold text-xs rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer"
+          >
+            <Database size={14} />
+            <span>Bulk Data Sync</span>
+          </button>
         </div>
       </header>
 
@@ -79,7 +90,7 @@ export default function AckDashboard({ onBack }: AckDashboardProps) {
               }`}
             >
               <TrendingUp size={13} />
-              Weekly Heatmap
+              Cohort Heatmap (Weekly / Monthly)
             </button>
             <button
               onClick={() => setActiveTab("single")}
@@ -104,6 +115,12 @@ export default function AckDashboard({ onBack }: AckDashboardProps) {
       ) : (
         <AckSingleOrg themeMode={themeMode} timezone={timezone} setTimezone={setTimezone} />
       )}
+
+      {/* Bulk Sync Data Modal */}
+      <BulkSyncModal
+        isOpen={showBulkSyncModal}
+        onClose={() => setShowBulkSyncModal(false)}
+      />
     </div>
   );
 }

@@ -2,18 +2,42 @@ import { DeviceRecord, TimelineEvent, DeviceStatus } from './types';
 
 const generateEvents = (status: DeviceStatus): TimelineEvent[] => {
   const now = Math.floor(Date.now() / 1000);
+  const baseEvents: TimelineEvent[] = [
+    // Firmware Diagnostics
+    { timestamp: now - 14400, text: 'Device firmware version reported [EVN_SE_GIT_TAG_ID]', type: 'fw_diagnostics', category: 'FW_DIAGNOSTICS', eventId: 'EVN_SE_GIT_TAG_ID' },
+    { timestamp: now - 14380, text: 'Device restarted after power on [EVN_RESTART_ID]', type: 'fw_diagnostics', category: 'FW_DIAGNOSTICS', eventId: 'EVN_RESTART_ID' },
+    { timestamp: now - 14360, text: 'Device uptime reported [EVN_SYS_UPTIME_ID]', type: 'fw_diagnostics', category: 'FW_DIAGNOSTICS', eventId: 'EVN_SYS_UPTIME_ID' },
+    { timestamp: now - 14340, text: 'RTC is working correctly [EVN_RTC_OK_ID]', type: 'fw_diagnostics', category: 'FW_DIAGNOSTICS', eventId: 'EVN_RTC_OK_ID' },
+    
+    // Sensor
+    { timestamp: now - 10800, text: 'Sensor sheet connection detected [EVN_SH_ONE_CONN_ID]', type: 'sensor', category: 'SENSOR', eventId: 'EVN_SH_ONE_CONN_ID' },
+    
+    // Storage
+    { timestamp: now - 9000, text: 'SD card connected and detected [EVN_SDCARD_CONN_ID]', type: 'storage', category: 'STORAGE', eventId: 'EVN_SDCARD_CONN_ID' },
+    
+    // Network
+    { timestamp: now - 7200, text: 'Device reported online status [EVN_DEV_ONLINE_ID]', type: 'network', category: 'NETWORK', eventId: 'EVN_DEV_ONLINE_ID' },
+    { timestamp: now - 7180, text: 'Wi-Fi signal strength reported by the device [EVN_RSSI_ID] (-65 dBm, 54 Mbps)', type: 'network', category: 'NETWORK', eventId: 'EVN_RSSI_ID' },
+    
+    // Upload
+    { timestamp: now - 5400, text: 'FSR threshold received from server and applied [EVN_FSRTH_SERVER_SET_ID]', type: 'upload', category: 'UPLOAD', eventId: 'EVN_FSRTH_SERVER_SET_ID' },
+  ];
+
   if (status === 'Sheet Disconnected') {
     return [
-      { timestamp: now - 3600, text: 'BCG sensor sheet physically disconnected', type: 'disconnect', label: 'SHEET1' }
+      ...baseEvents,
+      { timestamp: now - 3600, text: 'Sensor sheet disconnection detected [EVN_SH_ONE_DIS_ID]', type: 'sensor', category: 'SENSOR', eventId: 'EVN_SH_ONE_DIS_ID' }
     ];
   }
   if (status === 'Low FSR (Not Occupied)') {
     return [
-      { timestamp: now - 1800, text: 'FSR values below acceptable threshold', type: 'low_fsr', label: 'Low FSR (Not Occupied)' }
+      ...baseEvents,
+      { timestamp: now - 1800, text: 'Patient is off the bed [EVN_OFF_BED_ID]', type: 'fw_diagnostics', category: 'FW_DIAGNOSTICS', eventId: 'EVN_OFF_BED_ID' }
     ];
   }
   return [
-    { timestamp: now - 7200, text: 'Vitals record successfully written', type: 'success', label: 'Record Inserted' }
+    ...baseEvents,
+    { timestamp: now - 3600, text: 'Patient is on the bed [EVN_ON_BED_ID]', type: 'fw_diagnostics', category: 'FW_DIAGNOSTICS', eventId: 'EVN_ON_BED_ID' }
   ];
 };
 

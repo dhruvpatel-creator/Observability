@@ -51,7 +51,7 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
   // Fetcher state
   const [selectedFacilityIds, setSelectedFacilityIds] = useState<string[]>([]);
   const [facilitySearch, setFacilitySearch] = useState('');
-  const [fetchTargetType, setFetchTargetType] = useState<'ALL' | 'DAR' | 'ACK'>('ALL');
+  const [fetchTargetType, setFetchTargetType] = useState<'DAR' | 'ACK'>('DAR');
   const [startDate, setStartDate] = useState<string>(() => {
     const d = new Date();
     d.setDate(d.getDate() - 6);
@@ -171,12 +171,11 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
   };
 
   // Helper: Select facilities with missing data based on current completeness evaluation
-  const handleSelectMissingFacilities = (type: 'DAR' | 'ACK' | 'BOTH') => {
+  const handleSelectMissingFacilities = (type: 'DAR' | 'ACK') => {
     const missingSet = new Set<string>();
     completenessRecords.forEach(r => {
       if (type === 'DAR' && r.dar_status !== 'COMPLETE') missingSet.add(r.facility_id);
       if (type === 'ACK' && r.ack_status !== 'COMPLETE') missingSet.add(r.facility_id);
-      if (type === 'BOTH' && (r.dar_status !== 'COMPLETE' || r.ack_status !== 'COMPLETE')) missingSet.add(r.facility_id);
     });
     setSelectedFacilityIds(Array.from(missingSet));
   };
@@ -194,7 +193,7 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
     const minDate = dates[0];
     const maxDate = dates[dates.length - 1];
 
-    if (!confirm(`Bulk Fetch missing DAR & ACK data for ${uniqueFacilityIds.length} facility(ies) between ${minDate} and ${maxDate}?`)) {
+    if (!confirm(`Bulk Fetch missing DAR data for ${uniqueFacilityIds.length} facility(ies) between ${minDate} and ${maxDate}?`)) {
       return;
     }
 
@@ -202,12 +201,12 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
     setSelectedFacilityIds(uniqueFacilityIds);
     setStartDate(minDate);
     setEndDate(maxDate);
-    setFetchTargetType('ALL');
+    setFetchTargetType('DAR');
     setActiveTab('fetcher');
 
     // Trigger batch ingestion immediately
     setTimeout(() => {
-      handleStartBatchIngestionWithParams(uniqueFacilityIds, minDate, maxDate, 'ALL');
+      handleStartBatchIngestionWithParams(uniqueFacilityIds, minDate, maxDate, 'DAR');
     }, 100);
   };
 
@@ -216,7 +215,7 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
     targetIds: string[], 
     startD: string, 
     endD: string, 
-    targetType: 'ALL' | 'DAR' | 'ACK'
+    targetType: 'DAR' | 'ACK'
   ) => {
     const idsToRun = targetIds.length > 0 ? targetIds : FACILITY_LIST.map(f => f.id);
     if (idsToRun.length === 0) {
@@ -228,7 +227,7 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
     setProgressPercent(2);
     setCurrentStatusMsg(`Initializing chunked bulk ingestion (${targetType}) for ${idsToRun.length} facilities...`);
     setIngestionLogs([
-      `[${new Date().toLocaleTimeString()}] 🚀 Bulk Fetch Started`,
+      `[${new Date().toLocaleTimeString(undefined, { timeZone: 'UTC' })} UTC] 🚀 Bulk Fetch Started`,
       `-> Target Data: ${targetType}`,
       `-> Total Facilities: ${idsToRun.length}`,
       `-> Date Range: ${startD} to ${endD}`
@@ -252,7 +251,7 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
         setCurrentStatusMsg(`[Chunk ${chunkNum}/${totalChunks}] Fetching data for ${chunkIds.length} facilities (${currentPct}%)...`);
 
         // Fetch DAR
-        if (targetType === 'DAR' || targetType === 'ALL') {
+        if (targetType === 'DAR') {
           const res = await fetch('/api/admin/fetch-dar', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -269,18 +268,18 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
             processedFacilitiesTotal += (darData.processedFacilities || 0);
             setIngestionLogs(prev => [
               ...prev,
-              `[${new Date().toLocaleTimeString()}] ✅ Chunk ${chunkNum}/${totalChunks} DAR: ${darData.processedFacilities} facilities, ${darData.totalDevices} devices, ${darData.recordsCreated} records synced.`
+              `[${new Date().toLocaleTimeString(undefined, { timeZone: 'UTC' })} UTC] ✅ Chunk ${chunkNum}/${totalChunks} DAR: ${darData.processedFacilities} facilities, ${darData.totalDevices} devices, ${darData.recordsCreated} records synced.`
             ]);
           } else {
             setIngestionLogs(prev => [
               ...prev,
-              `[${new Date().toLocaleTimeString()}] ⚠️ Chunk ${chunkNum}/${totalChunks} DAR Error: ${darData.error}`
+              `[${new Date().toLocaleTimeString(undefined, { timeZone: 'UTC' })} UTC] ⚠️ Chunk ${chunkNum}/${totalChunks} DAR Error: ${darData.error}`
             ]);
           }
         }
 
         // Fetch ACK
-        if (targetType === 'ACK' || targetType === 'ALL') {
+        if (targetType === 'ACK') {
           const res = await fetch('/api/admin/fetch-ack', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -295,12 +294,12 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
             aggregatedAckAlerts += (ackData.totalAlertsFetched || 0);
             setIngestionLogs(prev => [
               ...prev,
-              `[${new Date().toLocaleTimeString()}] ✅ Chunk ${chunkNum}/${totalChunks} ACK: ${ackData.processedFacilities} facilities, ${ackData.totalAlertsFetched} alerts fetched.`
+              `[${new Date().toLocaleTimeString(undefined, { timeZone: 'UTC' })} UTC] ✅ Chunk ${chunkNum}/${totalChunks} ACK: ${ackData.processedFacilities} facilities, ${ackData.totalAlertsFetched} alerts fetched.`
             ]);
           } else {
             setIngestionLogs(prev => [
               ...prev,
-              `[${new Date().toLocaleTimeString()}] ⚠️ Chunk ${chunkNum}/${totalChunks} ACK Error: ${ackData.error}`
+              `[${new Date().toLocaleTimeString(undefined, { timeZone: 'UTC' })} UTC] ⚠️ Chunk ${chunkNum}/${totalChunks} ACK Error: ${ackData.error}`
             ]);
           }
         }
@@ -318,7 +317,7 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
       });
       setIngestionLogs(prev => [
         ...prev,
-        `[${new Date().toLocaleTimeString()}] 🎉 Bulk Job Finished Successfully!`,
+        `[${new Date().toLocaleTimeString(undefined, { timeZone: 'UTC' })} UTC] 🎉 Bulk Job Finished Successfully!`,
         `-> Total Facilities Processed: ${idsToRun.length}`,
         `-> Total Devices Checked: ${aggregatedDevices}`,
         `-> DAR Hourly Records Created: ${aggregatedDarRecords}`,
@@ -332,7 +331,7 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
       setCurrentStatusMsg(`Batch ingestion failed: ${err.message || err}`);
       setIngestionLogs(prev => [
         ...prev,
-        `[${new Date().toLocaleTimeString()}] ❌ Network/Server exception: ${err.message || err}`
+        `[${new Date().toLocaleTimeString(undefined, { timeZone: 'UTC' })} UTC] ❌ Network/Server exception: ${err.message || err}`
       ]);
     } finally {
       setIngesting(false);
@@ -805,19 +804,7 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
                 <h3 className="text-sm font-bold text-white border-b border-slate-800 pb-2.5 flex items-center gap-2">
                   <Database size={16} className="text-purple-400" /> Ingestion Target Data
                 </h3>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    onClick={() => setFetchTargetType('ALL')}
-                    className={`py-2 px-3 rounded-lg text-xs font-semibold border transition cursor-pointer flex flex-col items-center gap-1 ${
-                      fetchTargetType === 'ALL'
-                        ? 'bg-gradient-to-r from-cyan-950 to-purple-950 border-cyan-500 text-white shadow-lg'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <Zap size={14} className="text-cyan-400" />
-                    Both (DAR & ACK)
-                  </button>
-
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     onClick={() => setFetchTargetType('DAR')}
                     className={`py-2 px-3 rounded-lg text-xs font-semibold border transition cursor-pointer flex flex-col items-center gap-1 ${
@@ -917,7 +904,7 @@ export default function AdminDashboard({ onBack }: AdminDashboardProps) {
                   </>
                 ) : (
                   <>
-                    <Play size={16} /> Bulk Fetch & Store {fetchTargetType === 'ALL' ? 'DAR & ACK Data' : fetchTargetType === 'DAR' ? 'DAR Telemetry' : 'ACK Alerts'}
+                    <Play size={16} /> Bulk Fetch & Store {fetchTargetType === 'DAR' ? 'DAR Telemetry' : 'ACK Alerts'}
                   </>
                 )}
               </button>

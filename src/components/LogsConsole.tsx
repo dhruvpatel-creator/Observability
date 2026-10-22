@@ -540,8 +540,8 @@ export default function LogsConsole({ onBack }: LogsConsoleProps) {
             ) : (
               filteredCombinedLogs.map((log) => {
                 const formattedTs = typeof log.timestamp === 'number' 
-                  ? new Date(log.timestamp).toLocaleTimeString(undefined, { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
-                  : new Date(log.timestamp).toLocaleTimeString(undefined, { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                  ? new Date(log.timestamp).toLocaleTimeString(undefined, { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC' }) + ' UTC'
+                  : new Date(log.timestamp).toLocaleTimeString(undefined, { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'UTC' }) + ' UTC';
 
                 const isExpanded = expandedLogId === log.id;
 

@@ -577,7 +577,7 @@ export default function FacilityHealth({ onBack }: FacilityHealthProps) {
                 <motion.div 
                   initial={{ opacity: 0, scale: 0.95, y: 20 }}
                   animate={{ opacity: 1, scale: 1, y: 0 }}
-                  className="bg-zinc-50 w-full max-w-6xl max-h-full overflow-y-auto rounded-3xl shadow-2xl relative"
+                  className="bg-zinc-50 w-full max-w-[1440px] max-h-full overflow-y-auto rounded-3xl shadow-2xl relative"
                 >
                   <div className="sticky top-0 z-10 bg-zinc-50/80 backdrop-blur-md px-8 py-4 border-b border-zinc-200 flex justify-between items-center">
                     <div>
@@ -586,13 +586,16 @@ export default function FacilityHealth({ onBack }: FacilityHealthProps) {
                     </div>
                     <button 
                       onClick={() => setSelectedDeepDive(null)}
-                      className="p-2 hover:bg-zinc-200 rounded-full transition-colors"
+                      className="p-1.5 hover:bg-zinc-200 rounded-full transition-colors"
                     >
-                      <XCircle size={24} className="text-zinc-400" />
+                      <XCircle size={20} className="text-zinc-400" />
                     </button>
                   </div>
-                  <div className="p-8">
-                    <DeviceDetail device={selectedDeepDive} />
+                  <div className="p-5 sm:p-6">
+                    <DeviceDetail 
+                      device={selectedDeepDive} 
+                      onUpdateDevice={(updated) => setSelectedDeepDive(updated)}
+                    />
                   </div>
                 </motion.div>
               </div>

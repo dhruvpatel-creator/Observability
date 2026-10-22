@@ -529,7 +529,7 @@ export default function EmailAlertsDashboard({ onBack }: EmailAlertsDashboardPro
                             <span>Recipients: <strong className="text-zinc-300 font-mono">{rule.emails}</strong></span>
                           </div>
 
-                          <p className="text-[9px] text-zinc-500 font-bold mt-2">Updated: {new Date(rule.updatedAt).toLocaleString()}</p>
+                          <p className="text-[9px] text-zinc-500 font-bold mt-2">Updated: {new Date(rule.updatedAt).toLocaleString(undefined, { timeZone: 'UTC' })} UTC</p>
                         </div>
 
                         {/* Action buttons */}
